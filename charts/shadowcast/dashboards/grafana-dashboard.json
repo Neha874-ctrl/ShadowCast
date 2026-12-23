@@ -1,15 +1,496 @@
 {
-  "annotations": { "list": [] },
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Auto-provisioned ShadowCast traffic-shadowing observability dashboard powered by Prometheus HTTP SD, Envoy xDS, Diferencia, and the ShadowCast control plane.",
   "editable": true,
   "fiscalYearStartMonth": 0,
-  "graphTooltip": 0,
+  "graphTooltip": 1,
+  "id": null,
   "links": [],
   "liveNow": false,
-  "panels": [],
   "refresh": "5s",
-  "schemaVersion": 38,
+  "schemaVersion": 39,
   "style": "dark",
-  "tags": ["shadowcast"],
-  "time": { "from": "now-1h", "to": "now" },
-  "title": "ShadowCast Dashboard", "uid": "shadowcast-dashboard"
+  "tags": ["shadowcast", "envoy", "diferencia", "prometheus", "kubernetes"],
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {
+    "refresh_intervals": ["5s", "10s", "30s", "1m", "5m"]
+  },
+  "timezone": "browser",
+  "title": "ShadowCast Live Traffic Observability",
+  "uid": "shadowcast-live",
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "All", "value": "$__all" },
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "definition": "label_values(shadowcast_session_state, session_id)",
+        "hide": 0,
+        "includeAll": true,
+        "allValue": ".*",
+        "label": "Session ID",
+        "multi": false,
+        "name": "session_id",
+        "options": [],
+        "query": {
+          "query": "label_values(shadowcast_session_state, session_id)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": false, "text": "All", "value": "$__all" },
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "definition": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, primary_host)",
+        "hide": 0,
+        "includeAll": true,
+        "allValue": ".*",
+        "label": "Primary Host",
+        "multi": false,
+        "name": "primary_host",
+        "options": [],
+        "query": {
+          "query": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, primary_host)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": false, "text": "All", "value": "$__all" },
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "definition": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, shadow_host)",
+        "hide": 0,
+        "includeAll": true,
+        "allValue": ".*",
+        "label": "Shadow Host",
+        "multi": false,
+        "name": "shadow_host",
+        "options": [],
+        "query": {
+          "query": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, shadow_host)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 6,
+      "title": "Circuit Breaker Status",
+      "description": "Control-plane session lifecycle state (0=INITIALIZED, 1=ACTIVE, 2=PAUSED, 3=CIRCUIT_BREAKER_TRIPPED).",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "max(shadowcast_session_state{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "legendFormat": "Session State",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "INITIALIZED", "color": "blue", "index": 0 },
+                "1": { "text": "ACTIVE", "color": "green", "index": 1 },
+                "2": { "text": "PAUSED", "color": "yellow", "index": 2 },
+                "3": { "text": "TRIPPED", "color": "red", "index": 3 }
+              }
+            }
+          ],
+          "noValue": "NO SESSION",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 },
+              { "color": "yellow", "value": 2 },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "title": "Active Mirror Percentage",
+      "description": "Effective live traffic fraction mirrored to the Shadow service (drops to 0% when paused or tripped).",
+      "type": "gauge",
+      "gridPos": { "h": 5, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "max(shadowcast_session_mirror_percentage{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "legendFormat": "Effective Mirror %",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "unit": "percent",
+          "noValue": "0%",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "yellow", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "title": "Circuit Breaker Tripped Flag",
+      "description": "1 indicates the 5-second watchdog tripped the circuit breaker and zeroed mirroring.",
+      "type": "stat",
+      "gridPos": { "h": 5, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "max(shadowcast_session_circuit_breaker_tripped{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "legendFormat": "CB Tripped",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "HEALTHY", "color": "green", "index": 0 },
+                "1": { "text": "CIRCUIT BREAKER TRIPPED", "color": "red", "index": 1 }
+              }
+            }
+          ],
+          "noValue": "NO DATA",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 1,
+      "title": "Primary vs Shadow RPS",
+      "description": "Incoming upstream requests per second comparing Primary and Shadow Envoy clusters.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m]))",
+          "legendFormat": "Primary (Baseline)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m]))",
+          "legendFormat": "Shadow (Candidate)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2, "fillOpacity": 12 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Primary (Baseline)" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#60a5fa" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Shadow (Candidate)" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#a78bfa" } }]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "title": "2xx Success Rate (%)",
+      "description": "Percentage of upstream requests returning HTTP 2xx for Primary vs Shadow.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])), 0.001)",
+          "legendFormat": "Primary 2xx %",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])), 0.001)",
+          "legendFormat": "Shadow 2xx %",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "unit": "percent",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2, "fillOpacity": 10 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Primary 2xx %" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#34d399" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Shadow 2xx %" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#60a5fa" } }]
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "title": "Latency Comparison (P50 / P95 / P99)",
+      "description": "Histogram quantiles computed from envoy_cluster_upstream_rq_time_bucket (milliseconds).",
+      "type": "timeseries",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Primary P50",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Primary P95",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Primary P99",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Shadow P50",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Shadow P95",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "legendFormat": "Shadow P99",
+          "range": true,
+          "refId": "F"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2, "fillOpacity": 6 }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "title": "Shadow 5xx Error Rate (20% Circuit Breaker Threshold)",
+      "description": "Shadow HTTP 5xx percentage with a visible 20% circuit-breaker trip threshold line.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\", envoy_response_code_class=\"5\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])), 0.001)",
+          "legendFormat": "Shadow 5xx %",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "100 * max(shadowcast_session_circuit_breaker_threshold{session_id=~\"$session_id\"})",
+          "legendFormat": "Circuit Breaker Threshold %",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 100,
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 20 }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "thresholdsStyle": { "mode": "line+dashed" }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Shadow 5xx %" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#f87171" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Circuit Breaker Threshold %" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "#fbbf24" } },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [6, 4] } }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "title": "Diferencia Mismatches",
+      "description": "Response mismatch trend from diferencia_mismatches_total filtered by session_id.",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "sum(rate(diferencia_mismatches_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"}[1m]))",
+          "legendFormat": "Mismatch Rate (req/s)",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "editorMode": "code",
+          "expr": "sum(diferencia_mismatches_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "legendFormat": "Total Mismatches (cumulative)",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2, "fillOpacity": 12 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Mismatch Rate (req/s)" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#fbbf24" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Total Mismatches (cumulative)" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "#f472b6" } }]
+          }
+        ]
+      }
+    }
+  ]
 }

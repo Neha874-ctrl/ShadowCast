@@ -12,3 +12,19 @@ resources:
   requests:
     cpu: 100m
     memory: 128Mi
+
+# Control-plane backend endpoints for Prometheus HTTP SD and session state metrics.
+# Override these for external/EC2 FastAPI deployments (never embed API tokens in URLs).
+backend:
+  httpSdUrl: "http://shadowcast-backend.default.svc.cluster.local:8000/api/v1/prometheus/targets"
+  metricsTarget: "shadowcast-backend.default.svc.cluster.local:8000"
+  refreshInterval: "5s"
+
+prometheus:
+  scrapeInterval: "5s"
+  # Optional local dev controller scrape target (set empty string to disable in cluster)
+  controllerTarget: "172.19.0.1:8082"
+
+grafana:
+  dashboardUid: "shadowcast-live"
+  enabled: true

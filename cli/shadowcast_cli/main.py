@@ -201,12 +201,33 @@ def grafana(
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open Grafana URL in default browser"),
 ):
     """Get or launch the pre-filtered Grafana dashboard for a session."""
+    from urllib.parse import urlparse
+    import httpx
+
     client = ShadowCastAPIClient()
     sess = client.request("GET", f"/api/v1/sessions/{session_id}")
     url = sess.get("grafana_url")
     if not url:
         console.print("[yellow]Session is not active yet. Run:[/yellow] shadowcast session apply " + session_id)
         raise typer.Exit(code=1)
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        console.print(f"[bold red]Error:[/bold red] Backend returned an invalid Grafana URL: {url}")
+        raise typer.Exit(code=1)
+
+    grafana_base = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        with httpx.Client(timeout=2.0) as hc:
+            probe = hc.get(f"{grafana_base}/api/health")
+            if probe.status_code >= 500:
+                console.print(f"[yellow]Warning:[/yellow] Grafana at {grafana_base} responded with HTTP {probe.status_code}.")
+    except httpx.RequestError:
+        console.print(
+            f"[yellow]Warning:[/yellow] Grafana at {grafana_base} is not currently reachable. "
+            "Start Grafana or check port-forwarding (e.g. kubectl port-forward svc/grafana 3000:3000)."
+        )
+
     console.print(f"[bold green]Grafana Dashboard URL:[/bold green] {url}")
     if open_browser:
         webbrowser.open(url)

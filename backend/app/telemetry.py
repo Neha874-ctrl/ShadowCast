@@ -1,6 +1,6 @@
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 import httpx
-from .config import PROMETHEUS_URL, GRAFANA_URL, GRAFANA_DASHBOARD_UID
+from .config import PROMETHEUS_URL, GRAFANA_URL, GRAFANA_DASHBOARD_UID, GRAFANA_ORG_ID
 
 async def prom_instant_query(query: str) -> float:
     try:
@@ -34,13 +34,22 @@ async def prom_range_query(query: str, minutes: int = 15, step: str = "15s") -> 
         return []
 
 def build_grafana_url(session: dict) -> str:
+    """Build a properly URL-encoded Grafana deep link for the shadowcast-live dashboard."""
     pri_host = urlparse(session["primary_url"]).netloc
     shad_host = urlparse(session["shadow_url"]).netloc
-    return (
-        f"{GRAFANA_URL}/d/{GRAFANA_DASHBOARD_UID}/shadowcast-live"
-        f"?orgId=1&var-session_id={session['id']}&var-primary_host={pri_host}"
-        f"&var-shadow_host={shad_host}&from=now-15m&to=now&refresh=5s"
+    params = urlencode(
+        {
+            "orgId": GRAFANA_ORG_ID,
+            "var-session_id": session["id"],
+            "var-primary_host": pri_host,
+            "var-shadow_host": shad_host,
+            "from": "now-15m",
+            "to": "now",
+            "refresh": "5s",
+        }
     )
+    base = GRAFANA_URL.rstrip("/")
+    return f"{base}/d/{GRAFANA_DASHBOARD_UID}/{GRAFANA_DASHBOARD_UID}?{params}"
 
 async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
     w = f"{window_sec}s"

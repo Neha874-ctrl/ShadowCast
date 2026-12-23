@@ -1,0 +1,284 @@
+/* ShadowCast Cockpit — Matte dark GNOME / Libadwaita theme
+ * Clean hierarchy, subtle hairline borders, zero neon or excessive gradients.
+ */
+
+window.shadowcast-window {
+    background-color: #121316;
+    color: #e6e8ec;
+}
+
+.shadowcast-sidebar {
+    background-color: #17191e;
+    border-right: 1px solid #262932;
+}
+
+.shadowcast-sidebar-list {
+    background-color: transparent;
+    padding: 6px;
+}
+
+.shadowcast-sidebar-list > row {
+    border-radius: 8px;
+    margin: 2px 0;
+    padding: 8px 10px;
+    color: #a3a9b6;
+}
+
+.shadowcast-sidebar-list > row:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+    color: #e6e8ec;
+}
+
+.shadowcast-sidebar-list > row:selected {
+    background-color: #252934;
+    color: #f3f4f6;
+}
+
+.shadowcast-headerbar {
+    background-color: #15171c;
+    border-bottom: 1px solid #242730;
+    box-shadow: none;
+}
+
+.shadowcast-brand-mark {
+    background-color: #2b4c7e;
+    color: #eef2ff;
+    border-radius: 7px;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 4px 7px;
+    letter-spacing: 0.5px;
+}
+
+.shadowcast-brand-title {
+    font-weight: 600;
+    font-size: 14px;
+    color: #f1f3f5;
+}
+
+.shadowcast-brand-subtitle {
+    font-size: 11px;
+    color: #7d8594;
+}
+
+.shadowcast-card {
+    background-color: #1a1d24;
+    border: 1px solid #2a2e38;
+    border-radius: 10px;
+    padding: 16px;
+}
+
+.shadowcast-card-compact {
+    background-color: #1a1d24;
+    border: 1px solid #2a2e38;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.shadowcast-metric-card {
+    background-color: #181b21;
+    border: 1px solid #282c36;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.shadowcast-section-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f1f3f5;
+}
+
+.shadowcast-page-title {
+    font-size: 20px;
+    font-weight: 650;
+    color: #f5f6f8;
+}
+
+.shadowcast-page-subtitle {
+    font-size: 12.5px;
+    color: #8b92a1;
+}
+
+.shadowcast-label-muted {
+    font-size: 11.5px;
+    color: #8b92a1;
+}
+
+.shadowcast-label-dim {
+    font-size: 11px;
+    color: #6c7382;
+}
+
+.shadowcast-mono {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+}
+
+.shadowcast-kpi-label {
+    font-size: 11.5px;
+    color: #8b92a1;
+    font-weight: 500;
+}
+
+.shadowcast-kpi-value {
+    font-size: 22px;
+    font-weight: 650;
+    color: #f3f4f6;
+    font-family: monospace;
+    font-feature-settings: "tnum";
+}
+
+.shadowcast-kpi-primary {
+    color: #7eb2f0;
+}
+
+.shadowcast-kpi-shadow {
+    color: #b4a7f5;
+}
+
+.shadowcast-kpi-ok {
+    color: #4ade80;
+}
+
+.shadowcast-kpi-warn {
+    color: #fbbf24;
+}
+
+.shadowcast-kpi-error {
+    color: #f87171;
+}
+
+/* Status pills */
+.shadowcast-badge {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+    border: 1px solid transparent;
+}
+
+.shadowcast-badge-active {
+    background-color: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.28);
+    color: #4ade80;
+}
+
+.shadowcast-badge-paused {
+    background-color: rgba(251, 191, 36, 0.11);
+    border-color: rgba(251, 191, 36, 0.28);
+    color: #fbbf24;
+}
+
+.shadowcast-badge-initialized {
+    background-color: rgba(147, 197, 253, 0.11);
+    border-color: rgba(147, 197, 253, 0.25);
+    color: #93c5fd;
+}
+
+.shadowcast-badge-error {
+    background-color: rgba(248, 113, 113, 0.14);
+    border-color: rgba(248, 113, 113, 0.32);
+    color: #f87171;
+}
+
+.shadowcast-badge-neutral {
+    background-color: rgba(148, 163, 184, 0.10);
+    border-color: rgba(148, 163, 184, 0.22);
+    color: #b4bccb;
+}
+
+/* Inline comparison table */
+.shadowcast-compare-header {
+    background-color: #15181e;
+    border-bottom: 1px solid #2a2e38;
+    padding: 9px 14px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #8b92a1;
+    letter-spacing: 0.4px;
+}
+
+.shadowcast-compare-row {
+    padding: 10px 14px;
+    border-bottom: 1px solid #232730;
+}
+
+.shadowcast-compare-row:last-child {
+    border-bottom: none;
+}
+
+.shadowcast-url-pill {
+    background-color: #12141a;
+    border: 1px solid #262a34;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-family: monospace;
+    font-size: 11.5px;
+    color: #c8ceda;
+}
+
+.shadowcast-callout-error {
+    background-color: rgba(248, 113, 113, 0.09);
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: #fca5a5;
+}
+
+.shadowcast-callout-ok {
+    background-color: rgba(52, 211, 153, 0.08);
+    border: 1px solid rgba(52, 211, 153, 0.24);
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: #86efac;
+}
+
+.shadowcast-callout-warn {
+    background-color: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.24);
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: #fde68a;
+}
+
+.shadowcast-separator {
+    background-color: #242730;
+    min-height: 1px;
+}
+
+.shadowcast-chip {
+    background-color: #20242d;
+    border: 1px solid #2f3441;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: #b8c0cf;
+}
+
+.shadowcast-sparkline-box {
+    background-color: #14171c;
+    border: 1px solid #262a34;
+    border-radius: 8px;
+}
+
+button.shadowcast-primary-btn {
+    background-color: #355ea8;
+    color: #f8fafc;
+    border-radius: 7px;
+    font-weight: 550;
+}
+
+button.shadowcast-primary-btn:hover {
+    background-color: #3f6cbf;
+}
+
+button.shadowcast-primary-btn:disabled {
+    background-color: #242832;
+    color: #6b7280;
+}
+
+.shadowcast-footer-meta {
+    border-top: 1px solid #242730;
+    padding: 10px 14px;
+}

@@ -1,0 +1,51 @@
+flowchart TB
+    subgraph Clients["Operator & Developer Interfaces"]
+        CLI["ShadowCast CLI<br/>(cli/ — Typer + Rich)"]
+        GTK["ShadowCast Cockpit<br/>(desktop-gtk/ — GTK4 + Libadwaita)"]
+        CFG["Shared Config<br/>~/.config/shadowcast/config.toml<br/>(Bearer Token + Server URL)"]
+        CLI -.-> CFG
+        GTK -.-> CFG
+    end
+
+    subgraph ControlPlane["Control Plane (FastAPI — Port 8000)"]
+        API["FastAPI Backend<br/>(backend/app/main.py)<br/>SSRF Firewall • Session Store • /metrics"]
+        WD["5s Circuit Breaker Watchdog<br/>(APScheduler + PromQL)"]
+        SD["HTTP Service Discovery<br/>GET /api/v1/prometheus/targets"]
+        API --- WD
+        API --- SD
+    end
+
+    subgraph Kubernetes["Kubernetes Cluster & Data Plane"]
+        OP["Go Kubernetes Operator<br/>(Controller-Runtime + Envoy xDS :18000)"]
+        CRD["ShadowPolicy CRD<br/>traffic.shadowcast.io/v1alpha1"]
+        ENVOY["Envoy Proxy Data Plane<br/>Ingress :10001 • Admin/Metrics :9901"]
+        PRI["Primary Service<br/>order-service :8080<br/>(100% Live User Response)"]
+        SHAD["Shadow Service<br/>shadow-service :8080<br/>(Async Mirror • Zero User Impact)"]
+        DIFF["Diferencia Comparator<br/>Proxy :8080 • Metrics :8060"]
+        CRD --> OP
+        OP -->|xDS Snapshot| ENVOY
+        ENVOY -->|100% Sync| PRI
+        ENVOY -.->|1%–100% Async Mirror| SHAD
+        ENVOY -.->|Async Diff| DIFF
+        DIFF -.-> PRI
+        DIFF -.-> SHAD
+    end
+
+    subgraph Observability["Observability Plane"]
+        PROM["Prometheus :9090<br/>http_sd_configs (5s refresh)"]
+        GRAF["Grafana :3000<br/>Auto-Provisioned Dashboard<br/>uid: shadowcast-live"]
+        PROM --> GRAF
+    end
+
+    CLI -->|HTTPS + Bearer Token| API
+    GTK -->|HTTPS + Bearer Token| API
+    API -->|Upsert / Patch / Zero %| CRD
+    SD -.->|Discovers Envoy :9901 & Diferencia :8060| PROM
+    API -->|/metrics gauges| PROM
+    ENVOY -->|/stats/prometheus| PROM
+    DIFF -->|/metrics| PROM
+    PROM -->|PromQL| WD
+    WD -.->|If Shadow 5xx > 20%: mirrorPercentage = 0| CRD
+    API -->|Deep Link with var-session_id| GRAF
+    CLI -->|shadowcast grafana| GRAF
+    GTK -->|Open Grafana Button| GRAF

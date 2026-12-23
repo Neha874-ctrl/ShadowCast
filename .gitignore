@@ -34,3 +34,9 @@ shadowcast-controller
 .venv/
 backend/data/
 *.egg-info/
+
+__pycache__/
+*.py[cod]
+
+__pycache__/
+*.py[cod]

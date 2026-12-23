@@ -62,6 +62,18 @@ data:
             action: replace
             target_label: kubernetes_pod_name
 
+      - job_name: 'shadowcast-active-sessions'
+        scrape_interval: 5s
+        http_sd_configs:
+          - url: 'http://shadowcast-backend.default.svc.cluster.local:8000/api/v1/prometheus/targets'
+            refresh_interval: 5s
+
+      - job_name: 'shadowcast-control-plane'
+        metrics_path: '/metrics'
+        scrape_interval: 5s
+        static_configs:
+          - targets: ['shadowcast-backend.default.svc.cluster.local:8000']
+
       - job_name: 'shadowcast-controller-local'
         static_configs:
-          - targets: ['172.19.0.1:8082'] 
+          - targets: ['172.19.0.1:8082']

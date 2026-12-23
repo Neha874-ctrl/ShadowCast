@@ -7,10 +7,17 @@ from typing import Dict, List, Optional
 import httpx
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, HttpUrl, Field
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from .config import STATE_FILE, ENVOY_METRICS_TARGET, DIFERENCIA_METRICS_TARGET
+from .config import (
+    STATE_FILE,
+    ENVOY_METRICS_TARGET,
+    ENVOY_METRICS_PATH,
+    DIFERENCIA_METRICS_TARGET,
+    DIFERENCIA_METRICS_PATH,
+)
 from .security import verify_bearer_token, validate_url_ssrf
 from .k8s_bridge import k8s_bridge
 from .telemetry import collect_session_metrics, prom_range_query, prom_instant_query, build_grafana_url
@@ -66,20 +73,94 @@ async def healthz():
         "active_sessions": sum(1 for s in SESSIONS.values() if s["status"] == "ACTIVE"),
     }
 
+def _prom_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _session_state_code(session: dict) -> int:
+    status = str(session.get("status", "")).upper()
+    if status == "ACTIVE":
+        return 1
+    if status == "PAUSED":
+        return 2
+    if status == "CIRCUIT_BREAKER_TRIPPED" or session.get("circuit_breaker_active"):
+        return 3
+    return 0
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def control_plane_metrics():
+    """Expose session lifecycle, mirror percentage, and circuit-breaker gauges for Prometheus."""
+    lines = [
+        "# HELP shadowcast_session_state Session state (0=INITIALIZED, 1=ACTIVE, 2=PAUSED, 3=CIRCUIT_BREAKER_TRIPPED)",
+        "# TYPE shadowcast_session_state gauge",
+        "# HELP shadowcast_session_mirror_percentage Effective active mirror percentage (0 when paused or tripped)",
+        "# TYPE shadowcast_session_mirror_percentage gauge",
+        "# HELP shadowcast_session_configured_mirror_percentage User-configured mirror percentage",
+        "# TYPE shadowcast_session_configured_mirror_percentage gauge",
+        "# HELP shadowcast_session_circuit_breaker_tripped 1 if circuit breaker is tripped for this session",
+        "# TYPE shadowcast_session_circuit_breaker_tripped gauge",
+        "# HELP shadowcast_session_circuit_breaker_threshold Configured 5xx error ratio threshold",
+        "# TYPE shadowcast_session_circuit_breaker_threshold gauge",
+    ]
+    for s in SESSIONS.values():
+        pri_host = urlparse(s["primary_url"]).netloc
+        shad_host = urlparse(s["shadow_url"]).netloc
+        labels = (
+            f'session_id="{_prom_escape(str(s["id"]))}",'
+            f'workspace="{_prom_escape(str(s.get("workspace", "default")))}",'
+            f'primary_host="{_prom_escape(pri_host)}",'
+            f'shadow_host="{_prom_escape(shad_host)}"'
+        )
+        state_code = _session_state_code(s)
+        configured_pct = int(s.get("mirror_percentage", 0) or 0)
+        effective_pct = configured_pct if state_code == 1 else 0
+        tripped = 1 if state_code == 3 else 0
+        threshold = float(s.get("circuit_breaker_threshold", 0.20))
+
+        lines.append(f"shadowcast_session_state{{{labels}}} {state_code}")
+        lines.append(f"shadowcast_session_mirror_percentage{{{labels}}} {effective_pct}")
+        lines.append(f"shadowcast_session_configured_mirror_percentage{{{labels}}} {configured_pct}")
+        lines.append(f"shadowcast_session_circuit_breaker_tripped{{{labels}}} {tripped}")
+        lines.append(f"shadowcast_session_circuit_breaker_threshold{{{labels}}} {threshold}")
+
+    return PlainTextResponse(
+        "\n".join(lines) + "\n",
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 @app.get("/api/v1/prometheus/targets")
 async def prometheus_http_sd():
-    """Auto-activates Prometheus scraping for all ACTIVE sessions via http_sd_configs."""
+    """Auto-activates Prometheus scraping for all ACTIVE sessions via http_sd_configs.
+
+    Emits separate target groups for Envoy (/stats/prometheus) and Diferencia (/metrics)
+    so Prometheus scrapes the correct metrics path for each exporter without credentials.
+    """
     targets = []
     for s in SESSIONS.values():
         if s["status"] == "ACTIVE":
+            common_labels = {
+                "job": "shadowcast-active-sessions",
+                "session_id": s["id"],
+                "workspace": s.get("workspace", "default"),
+                "primary_host": urlparse(s["primary_url"]).netloc,
+                "shadow_host": urlparse(s["shadow_url"]).netloc,
+            }
             targets.append({
-                "targets": [ENVOY_METRICS_TARGET, DIFERENCIA_METRICS_TARGET],
+                "targets": [ENVOY_METRICS_TARGET],
                 "labels": {
-                    "job": "shadowcast-active-sessions",
-                    "session_id": s["id"],
-                    "workspace": s.get("workspace", "default"),
-                    "primary_host": urlparse(s["primary_url"]).netloc,
-                    "shadow_host": urlparse(s["shadow_url"]).netloc,
+                    **common_labels,
+                    "component": "envoy",
+                    "__metrics_path__": ENVOY_METRICS_PATH,
+                },
+            })
+            targets.append({
+                "targets": [DIFERENCIA_METRICS_TARGET],
+                "labels": {
+                    **common_labels,
+                    "component": "diferencia",
+                    "__metrics_path__": DIFERENCIA_METRICS_PATH,
                 },
             })
     return targets
@@ -176,7 +257,10 @@ async def list_sessions():
 async def get_session(session_id: str):
     if session_id not in SESSIONS:
         raise HTTPException(status_code=404, detail="Session not found")
-    return SESSIONS[session_id]
+    session = SESSIONS[session_id]
+    if session.get("grafana_url"):
+        session["grafana_url"] = build_grafana_url(session)
+    return session
 
 @app.post("/api/v1/sessions/{session_id}/apply", dependencies=[Depends(verify_bearer_token)])
 async def apply_session(session_id: str):

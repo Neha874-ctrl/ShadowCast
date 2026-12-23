@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: prometheus-sa
-  namespace: default
+  namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -24,17 +24,17 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: prometheus-sa
-    namespace: default
+    namespace: {{ .Release.Namespace }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: prometheus-config
-  namespace: default
+  namespace: {{ .Release.Namespace }}
 data:
   prometheus.yml: |
     global:
-      scrape_interval: 5s
+      scrape_interval: {{ .Values.prometheus.scrapeInterval | default "5s" }}
 
     scrape_configs:
       - job_name: 'kubernetes-pods'
@@ -62,6 +62,22 @@ data:
             action: replace
             target_label: kubernetes_pod_name
 
+      # Auto-discovered active ShadowCast sessions (Envoy :9901 + Diferencia :8060)
+      - job_name: 'shadowcast-active-sessions'
+        scrape_interval: {{ .Values.prometheus.scrapeInterval | default "5s" }}
+        http_sd_configs:
+          - url: '{{ .Values.backend.httpSdUrl }}'
+            refresh_interval: {{ .Values.backend.refreshInterval | default "5s" }}
+
+      # ShadowCast control-plane session state, mirror %, and circuit-breaker gauges
+      - job_name: 'shadowcast-control-plane'
+        metrics_path: '/metrics'
+        scrape_interval: {{ .Values.prometheus.scrapeInterval | default "5s" }}
+        static_configs:
+          - targets: ['{{ .Values.backend.metricsTarget }}']
+{{- if .Values.prometheus.controllerTarget }}
+
       - job_name: 'shadowcast-controller-local'
         static_configs:
-          - targets: ['172.19.0.1:8082'] 
+          - targets: ['{{ .Values.prometheus.controllerTarget }}']
+{{- end }}
