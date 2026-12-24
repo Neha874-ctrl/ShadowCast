@@ -103,14 +103,16 @@ class TelemetryPage(Gtk.Box):
 
         # Session & window selector strip
         selector_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        sel_lbl = Gtk.Label(label="Session:")
-        sel_lbl.add_css_class("shadowcast-label-muted")
+        selector_bar.add_css_class("shadowcast-inset-panel")
+        sel_lbl = Gtk.Label(label="SESSION")
+        sel_lbl.add_css_class("shadowcast-section-eyebrow")
         self._session_dropdown = Gtk.DropDown.new_from_strings([])
         self._session_dropdown.set_hexpand(True)
         self._session_dropdown.connect("notify::selected", self._on_session_selected)
 
-        win_lbl = Gtk.Label(label="Window:")
-        win_lbl.add_css_class("shadowcast-label-muted")
+        win_lbl = Gtk.Label(label="WINDOW")
+        win_lbl.add_css_class("shadowcast-section-eyebrow")
+        win_lbl.set_margin_start(6)
         self._window_dropdown = Gtk.DropDown.new_from_strings([w[0] for w in _WINDOWS])
         self._window_dropdown.set_selected(self._window_idx)
         self._window_dropdown.connect("notify::selected", self._on_window_selected)
@@ -157,15 +159,44 @@ class TelemetryPage(Gtk.Box):
         # Top KPI row
         kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         kpi_row.set_homogeneous(True)
-        self._kpi_cb = KpiCard("Circuit Breaker", "—", "5s watchdog status")
-        self._kpi_mirror = KpiCard("Configured Mirror", "—", "Session status")
-        self._kpi_err = KpiCard("Shadow 5xx Rate", "—", "Error ratio in window")
-        self._kpi_mismatch = KpiCard("Diferencia Mismatch", "—", "mismatches / sec")
+        self._kpi_cb = KpiCard(
+            "Circuit Breaker", "—", "5s watchdog status", accent_css_class="shadowcast-accent-success"
+        )
+        self._kpi_mirror = KpiCard(
+            "Configured Mirror", "—", "Session status", accent_css_class="shadowcast-accent-shadow"
+        )
+        self._kpi_err = KpiCard(
+            "Shadow 5xx Rate", "—", "Error ratio in window", accent_css_class="shadowcast-accent-primary"
+        )
+        self._kpi_mismatch = KpiCard(
+            "Diferencia Mismatch", "—", "mismatches / sec", accent_css_class="shadowcast-accent-warning"
+        )
         kpi_row.append(self._kpi_cb)
         kpi_row.append(self._kpi_mirror)
         kpi_row.append(self._kpi_err)
         kpi_row.append(self._kpi_mismatch)
         data_box.append(kpi_row)
+
+        # Primary vs Shadow highlight cards (powered by real Prometheus values)
+        side_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        side_row.set_homogeneous(True)
+        self._card_primary = KpiCard(
+            "Primary Baseline (RPS)",
+            "—",
+            "2xx: —  •  P95: —",
+            value_css_class="shadowcast-kpi-primary",
+            accent_css_class="shadowcast-accent-primary",
+        )
+        self._card_shadow = KpiCard(
+            "Shadow Candidate (RPS)",
+            "—",
+            "2xx: —  •  P95: —",
+            value_css_class="shadowcast-kpi-shadow",
+            accent_css_class="shadowcast-accent-shadow",
+        )
+        side_row.append(self._card_primary)
+        side_row.append(self._card_shadow)
+        data_box.append(side_row)
 
         # Comparison matrix card
         cmp_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -173,7 +204,7 @@ class TelemetryPage(Gtk.Box):
         cmp_card.set_margin_top(2)
 
         cmp_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        cmp_top.set_margin_bottom(10)
+        cmp_top.set_margin_bottom(12)
         cmp_title = Gtk.Label(label="Primary vs Shadow Comparison", xalign=0)
         cmp_title.add_css_class("shadowcast-section-title")
         cmp_title.set_hexpand(True)
@@ -187,15 +218,36 @@ class TelemetryPage(Gtk.Box):
         h_metric = Gtk.Label(label="METRIC", xalign=0)
         h_metric.set_hexpand(True)
         h_metric.set_size_request(180, -1)
+
+        h_pri_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        h_pri_box.set_size_request(124, -1)
+        h_pri_box.set_halign(Gtk.Align.END)
+        h_pri_dot = Gtk.Box()
+        h_pri_dot.add_css_class("shadowcast-dot")
+        h_pri_dot.add_css_class("shadowcast-dot-primary")
+        h_pri_dot.set_valign(Gtk.Align.CENTER)
         h_pri = Gtk.Label(label="PRIMARY", xalign=1)
-        h_pri.set_size_request(120, -1)
+        h_pri.add_css_class("shadowcast-kpi-primary")
+        h_pri_box.append(h_pri_dot)
+        h_pri_box.append(h_pri)
+
+        h_shad_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        h_shad_box.set_size_request(124, -1)
+        h_shad_box.set_halign(Gtk.Align.END)
+        h_shad_dot = Gtk.Box()
+        h_shad_dot.add_css_class("shadowcast-dot")
+        h_shad_dot.add_css_class("shadowcast-dot-shadow")
+        h_shad_dot.set_valign(Gtk.Align.CENTER)
         h_shad = Gtk.Label(label="SHADOW", xalign=1)
-        h_shad.set_size_request(120, -1)
+        h_shad.add_css_class("shadowcast-kpi-shadow")
+        h_shad_box.append(h_shad_dot)
+        h_shad_box.append(h_shad)
+
         h_delta = Gtk.Label(label="DELTA / HEALTH", xalign=1)
-        h_delta.set_size_request(125, -1)
+        h_delta.set_size_request(128, -1)
         tbl_hdr.append(h_metric)
-        tbl_hdr.append(h_pri)
-        tbl_hdr.append(h_shad)
+        tbl_hdr.append(h_pri_box)
+        tbl_hdr.append(h_shad_box)
         tbl_hdr.append(h_delta)
         cmp_card.append(tbl_hdr)
 
@@ -220,8 +272,8 @@ class TelemetryPage(Gtk.Box):
             xalign=0,
             wrap=True,
         )
-        self._no_traffic_note.add_css_class("shadowcast-label-dim")
-        self._no_traffic_note.set_margin_top(10)
+        self._no_traffic_note.add_css_class("shadowcast-callout-info")
+        self._no_traffic_note.set_margin_top(12)
         self._no_traffic_note.set_visible(False)
         cmp_card.append(self._no_traffic_note)
 
@@ -235,18 +287,35 @@ class TelemetryPage(Gtk.Box):
         chart_title = Gtk.Label(label="Throughput Timeseries (RPS)", xalign=0)
         chart_title.add_css_class("shadowcast-section-title")
         chart_title.set_hexpand(True)
-        leg_pri = Gtk.Label(label="● Primary")
+
+        leg_pri_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        leg_pri_dot = Gtk.Box()
+        leg_pri_dot.add_css_class("shadowcast-dot")
+        leg_pri_dot.add_css_class("shadowcast-dot-primary")
+        leg_pri_dot.set_valign(Gtk.Align.CENTER)
+        leg_pri = Gtk.Label(label="Primary")
         leg_pri.add_css_class("shadowcast-kpi-primary")
         leg_pri.add_css_class("shadowcast-label-muted")
-        leg_shad = Gtk.Label(label="● Shadow")
+        leg_pri_box.append(leg_pri_dot)
+        leg_pri_box.append(leg_pri)
+
+        leg_shad_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        leg_shad_dot = Gtk.Box()
+        leg_shad_dot.add_css_class("shadowcast-dot")
+        leg_shad_dot.add_css_class("shadowcast-dot-shadow")
+        leg_shad_dot.set_valign(Gtk.Align.CENTER)
+        leg_shad = Gtk.Label(label="Shadow")
         leg_shad.add_css_class("shadowcast-kpi-shadow")
         leg_shad.add_css_class("shadowcast-label-muted")
+        leg_shad_box.append(leg_shad_dot)
+        leg_shad_box.append(leg_shad)
+
         chart_hdr.append(chart_title)
-        chart_hdr.append(leg_pri)
-        chart_hdr.append(leg_shad)
+        chart_hdr.append(leg_pri_box)
+        chart_hdr.append(leg_shad_box)
         chart_card.append(chart_hdr)
 
-        self._chart = RpsChartWidget(height=165)
+        self._chart = RpsChartWidget(height=195)
         chart_card.append(self._chart)
         data_box.append(chart_card)
 
@@ -449,20 +518,38 @@ class TelemetryPage(Gtk.Box):
 
         self._cb_banner.set_visible(tripped)
         self._cb_badge.set_status(cb_status)
+        self._kpi_cb.set_accent("shadowcast-accent-danger" if tripped else "shadowcast-accent-success")
         self._kpi_cb.set_value(
             cb_status,
             "Auto-halted on 5xx spike" if tripped else "Monitoring active sessions",
             "shadowcast-kpi-error" if tripped else "shadowcast-kpi-ok",
+        )
+        self._kpi_err.set_accent(
+            "shadowcast-accent-danger"
+            if err_5xx > 0.1
+            else ("shadowcast-accent-warning" if err_5xx > 0.02 else "shadowcast-accent-success")
         )
         self._kpi_err.set_value(
             format_float(err_5xx * 100.0, 2, "%"),
             "Shadow 5xx / total",
             "shadowcast-kpi-error" if err_5xx > 0.1 else ("shadowcast-kpi-warn" if err_5xx > 0.02 else "shadowcast-kpi-ok"),
         )
+        self._kpi_mismatch.set_accent(
+            "shadowcast-accent-warning" if mismatch_rps > 0 else "shadowcast-accent-success"
+        )
         self._kpi_mismatch.set_value(
             format_float(mismatch_rps, 3, " /s"),
             "Diferencia comparator",
             "shadowcast-kpi-warn" if mismatch_rps > 0 else "shadowcast-kpi-ok",
+        )
+
+        self._card_primary.set_value(
+            format_float(pri_rps, 2, " req/s"),
+            f"2xx: {format_float(pri_pass, 2, '%')}  •  P95: {format_float(pri_p95, 2, ' ms')}",
+        )
+        self._card_shadow.set_value(
+            format_float(shad_rps, 2, " req/s"),
+            f"2xx: {format_float(shad_pass, 2, '%')}  •  P95: {format_float(shad_p95, 2, ' ms')}",
         )
 
         self._rows["rps"].update(
@@ -539,15 +626,19 @@ class TelemetryPage(Gtk.Box):
             self._anomalies_box.remove(child)
 
         if not anomalies:
-            empty_lbl = Gtk.Label(label="No anomalies recorded for this session.", xalign=0)
-            empty_lbl.add_css_class("shadowcast-label-muted")
+            empty_lbl = Gtk.Label(
+                label="All clear — no anomalies or circuit-breaker trips recorded for this session.",
+                xalign=0,
+                wrap=True,
+            )
+            empty_lbl.add_css_class("shadowcast-callout-ok")
             self._anomalies_box.append(empty_lbl)
         else:
             for item in reversed(anomalies[-15:]):
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                row.add_css_class("shadowcast-compare-row")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.add_css_class("shadowcast-anomaly-row")
                 badge = StatusBadge(str(item.get("type", "EVENT")), css_variant="shadowcast-badge-error")
-                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                 info.set_hexpand(True)
                 details = Gtk.Label(label=str(item.get("details", "—")), xalign=0, wrap=True)
                 ts_lbl = Gtk.Label(

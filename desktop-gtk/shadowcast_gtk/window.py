@@ -8,7 +8,7 @@ from typing import Any
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
-from . import APP_NAME, __version__
+from . import APP_ID, APP_NAME, __version__
 from .api_client import AuthenticationError, ConfigError, ShadowCastClient
 from .pages.new_session import NewSessionPage
 from .pages.sessions import SessionsPage
@@ -36,6 +36,7 @@ class ShadowCastWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title=APP_NAME)
         self.set_default_size(1180, 780)
         self.set_size_request(520, 480)
+        self.set_icon_name(APP_ID)
         self.add_css_class("shadowcast-window")
 
         self._client = ShadowCastClient()
@@ -65,8 +66,8 @@ class ShadowCastWindow(Adw.ApplicationWindow):
         self.set_content(self._toast_overlay)
 
         self._split_view = Adw.NavigationSplitView()
-        self._split_view.set_min_sidebar_width(220)
-        self._split_view.set_max_sidebar_width(260)
+        self._split_view.set_min_sidebar_width(236)
+        self._split_view.set_max_sidebar_width(268)
 
         # --- Sidebar ---
         sidebar_toolbar = Adw.ToolbarView()
@@ -76,23 +77,32 @@ class ShadowCastWindow(Adw.ApplicationWindow):
         sidebar_header.add_css_class("shadowcast-headerbar")
         sidebar_header.set_show_end_title_buttons(False)
 
-        brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        brand_mark = Gtk.Label(label="SC")
-        brand_mark.add_css_class("shadowcast-brand-mark")
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        brand_box.set_valign(Gtk.Align.CENTER)
+        brand_box.set_margin_start(15)
+        brand_mark = Gtk.Image.new_from_icon_name(APP_ID)
+        brand_mark.set_pixel_size(30)
+        brand_mark.set_valign(Gtk.Align.CENTER)
+        brand_mark.add_css_class("shadowcast-brand-logo")
         brand_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         b_title = Gtk.Label(label="ShadowCast", xalign=0)
         b_title.add_css_class("shadowcast-brand-title")
-        b_sub = Gtk.Label(label="Cockpit", xalign=0)
+        b_sub = Gtk.Label(label=f"Cockpit  •  v{__version__}", xalign=0)
         b_sub.add_css_class("shadowcast-brand-subtitle")
         brand_text.append(b_title)
         brand_text.append(b_sub)
         brand_box.append(brand_mark)
         brand_box.append(brand_text)
-        sidebar_header.set_title_widget(brand_box)
+        sidebar_header.set_title_widget(Gtk.Box())
+        sidebar_header.pack_start(brand_box)
         sidebar_toolbar.add_top_bar(sidebar_header)
 
         sidebar_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         sidebar_content.set_vexpand(True)
+
+        nav_section_lbl = Gtk.Label(label="OBSERVABILITY", xalign=0)
+        nav_section_lbl.add_css_class("shadowcast-sidebar-section-label")
+        sidebar_content.append(nav_section_lbl)
 
         self._nav_list = Gtk.ListBox()
         self._nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -103,6 +113,7 @@ class ShadowCastWindow(Adw.ApplicationWindow):
             row = Gtk.ListBoxRow()
             inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             icon = Gtk.Image.new_from_icon_name(icon_name)
+            icon.set_pixel_size(16)
             lbl = Gtk.Label(label=label, xalign=0)
             inner.append(icon)
             inner.append(lbl)
@@ -113,22 +124,44 @@ class ShadowCastWindow(Adw.ApplicationWindow):
         sidebar_content.append(self._nav_list)
 
         # Sidebar footer with shared config details (token redacted)
-        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         footer.add_css_class("shadowcast-footer-meta")
+
+        footer_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        footer_card.add_css_class("shadowcast-footer-card")
+
+        fc_title = Gtk.Label(label="CONTROL PLANE", xalign=0)
+        fc_title.add_css_class("shadowcast-section-eyebrow")
+        footer_card.append(fc_title)
+
         self._footer_server = Gtk.Label(
             label=self._client.config.normalized_server_url or "—",
             xalign=0,
         )
-        self._footer_server.add_css_class("shadowcast-label-dim")
+        self._footer_server.add_css_class("shadowcast-label-muted")
         self._footer_server.add_css_class("shadowcast-mono")
+        self._footer_server.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        self._footer_server.set_tooltip_text(self._client.config.normalized_server_url or "")
+
+        k8s_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        k8s_row.set_valign(Gtk.Align.CENTER)
+        self._footer_k8s_dot = Gtk.Box()
+        self._footer_k8s_dot.add_css_class("shadowcast-dot")
+        self._footer_k8s_dot.add_css_class("shadowcast-dot-warn")
+        self._footer_k8s_dot.set_valign(Gtk.Align.CENTER)
         self._footer_k8s = Gtk.Label(label="K8s: checking…", xalign=0)
         self._footer_k8s.add_css_class("shadowcast-label-dim")
+        k8s_row.append(self._footer_k8s_dot)
+        k8s_row.append(self._footer_k8s)
+
         conn_btn = Gtk.Button(label="Connection Info")
-        conn_btn.set_margin_top(6)
+        conn_btn.set_margin_top(4)
         conn_btn.connect("clicked", lambda _b: self._show_connection_dialog())
-        footer.append(self._footer_server)
-        footer.append(self._footer_k8s)
-        footer.append(conn_btn)
+
+        footer_card.append(self._footer_server)
+        footer_card.append(k8s_row)
+        footer_card.append(conn_btn)
+        footer.append(footer_card)
         sidebar_content.append(footer)
 
         sidebar_toolbar.set_content(sidebar_content)
@@ -140,10 +173,13 @@ class ShadowCastWindow(Adw.ApplicationWindow):
 
         content_header = Adw.HeaderBar()
         content_header.add_css_class("shadowcast-headerbar")
+        # Keep the center slot empty so the page title aligns cleanly to the left
+        content_header.set_title_widget(Gtk.Box())
 
-        self._content_title = Gtk.Label(label=_NAV_ITEMS[0][1])
+        self._content_title = Gtk.Label(label=_NAV_ITEMS[0][1], xalign=0)
         self._content_title.add_css_class("shadowcast-brand-title")
-        content_header.set_title_widget(self._content_title)
+        self._content_title.add_css_class("shadowcast-header-title")
+        content_header.pack_start(self._content_title)
 
         self._conn_badge = StatusBadge("CHECKING", css_variant="shadowcast-badge-paused")
         self._conn_badge.set_tooltip_text("Control plane connection status")
@@ -278,6 +314,16 @@ class ShadowCastWindow(Adw.ApplicationWindow):
     def _set_connection_state(self, text: str, variant: str) -> None:
         self._conn_badge.set_status(text, css_variant=variant)
 
+    def _set_k8s_dot(self, dot_variant: str) -> None:
+        for cls in (
+            "shadowcast-dot-ok",
+            "shadowcast-dot-warn",
+            "shadowcast-dot-error",
+            "shadowcast-dot-muted",
+        ):
+            self._footer_k8s_dot.remove_css_class(cls)
+        self._footer_k8s_dot.add_css_class(dot_variant)
+
     def _show_connection_dialog(self) -> None:
         cfg = self._client.config
         body = (
@@ -363,6 +409,7 @@ class ShadowCastWindow(Adw.ApplicationWindow):
             self._footer_k8s.set_text(
                 "K8s: connected" if k8s_ok else "K8s: offline (local mode)"
             )
+            self._set_k8s_dot("shadowcast-dot-ok" if k8s_ok else "shadowcast-dot-warn")
             self._sessions_page.set_error(None)
             self._sessions_page.set_sessions(sessions)
             self._telemetry_page.set_sessions(sessions)
@@ -381,6 +428,7 @@ class ShadowCastWindow(Adw.ApplicationWindow):
             else:
                 self._set_connection_state("DISCONNECTED", "shadowcast-badge-error")
             self._footer_k8s.set_text("K8s: unknown")
+            self._set_k8s_dot("shadowcast-dot-error")
             self._sessions_page.set_error(str(exc))
 
         self._header_spinner.set_visible(True)

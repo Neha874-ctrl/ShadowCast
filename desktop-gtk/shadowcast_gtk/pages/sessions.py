@@ -98,6 +98,19 @@ class SessionsPage(Gtk.Box):
         self._error_box.append(self._error_label)
         root.append(self._error_box)
 
+        # Compact live summary strip (computed strictly from real loaded sessions)
+        stats_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        stats_strip.set_homogeneous(True)
+        self._stat_total = self._make_stat_tile("TOTAL SESSIONS", "0", "")
+        self._stat_active = self._make_stat_tile("ACTIVE", "0", "shadowcast-kpi-ok")
+        self._stat_paused = self._make_stat_tile("PAUSED", "0", "shadowcast-kpi-warn")
+        self._stat_tripped = self._make_stat_tile("CB TRIPPED", "0", "shadowcast-kpi-error")
+        stats_strip.append(self._stat_total["box"])
+        stats_strip.append(self._stat_active["box"])
+        stats_strip.append(self._stat_paused["box"])
+        stats_strip.append(self._stat_tripped["box"])
+        root.append(stats_strip)
+
         # Search + filter controls
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self._search_entry = Gtk.SearchEntry()
@@ -212,11 +225,35 @@ class SessionsPage(Gtk.Box):
             result.append(s)
         return result
 
+    @staticmethod
+    def _make_stat_tile(label: str, value: str, value_cls: str) -> dict[str, Any]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("shadowcast-stat-tile")
+        lbl = Gtk.Label(label=label, xalign=0)
+        lbl.add_css_class("shadowcast-stat-tile-label")
+        val = Gtk.Label(label=value, xalign=0)
+        val.add_css_class("shadowcast-stat-tile-value")
+        if value_cls:
+            val.add_css_class(value_cls)
+        box.append(lbl)
+        box.append(val)
+        return {"box": box, "value": val}
+
     def _render_sessions(self) -> None:
         total = len(self._sessions)
         active = sum(1 for s in self._sessions if str(s.get("status", "")).upper() == "ACTIVE")
+        paused = sum(1 for s in self._sessions if str(s.get("status", "")).upper() == "PAUSED")
+        tripped = sum(
+            1
+            for s in self._sessions
+            if "TRIPPED" in str(s.get("status", "")).upper() or bool(s.get("circuit_breaker_active"))
+        )
         noun = "session" if total == 1 else "sessions"
         self._count_chip.set_text(f"{total} {noun} • {active} active")
+        self._stat_total["value"].set_text(str(total))
+        self._stat_active["value"].set_text(str(active))
+        self._stat_paused["value"].set_text(str(paused))
+        self._stat_tripped["value"].set_text(str(tripped))
 
         while child := self._cards_box.get_first_child():
             self._cards_box.remove(child)
@@ -252,15 +289,39 @@ class SessionsPage(Gtk.Box):
         cb_active = bool(session.get("circuit_breaker_active"))
         is_busy = session_id in self._busy_ids
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
         card.add_css_class("shadowcast-card")
+        card.add_css_class("shadowcast-session-card")
+        if cb_active or "TRIPPED" in status:
+            card.add_css_class("shadowcast-session-tripped")
+        elif status == "ACTIVE":
+            card.add_css_class("shadowcast-session-active")
+        elif status == "PAUSED":
+            card.add_css_class("shadowcast-session-paused")
+        elif status == "INITIALIZED":
+            card.add_css_class("shadowcast-session-initialized")
 
         # Row 1: Identity + Status Badge
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        id_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        id_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         id_box.set_hexpand(True)
 
         name_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        status_dot = Gtk.Box()
+        status_dot.add_css_class("shadowcast-dot")
+        if cb_active or "TRIPPED" in status:
+            status_dot.add_css_class("shadowcast-dot-error")
+        elif status == "ACTIVE":
+            status_dot.add_css_class("shadowcast-dot-ok")
+        elif status == "PAUSED":
+            status_dot.add_css_class("shadowcast-dot-warn")
+        elif status == "INITIALIZED":
+            status_dot.add_css_class("shadowcast-dot-primary")
+        else:
+            status_dot.add_css_class("shadowcast-dot-muted")
+        status_dot.set_valign(Gtk.Align.CENTER)
+        name_row.append(status_dot)
+
         name_lbl = Gtk.Label(label=name, xalign=0)
         name_lbl.add_css_class("shadowcast-section-title")
         name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
@@ -285,22 +346,47 @@ class SessionsPage(Gtk.Box):
             sp.start()
             top.append(sp)
 
+        pct_badge_txt = f"{backend_pct}% LIVE" if status == "ACTIVE" else f"TARGET {backend_pct}%"
+        pct_chip = Gtk.Label(label=pct_badge_txt)
+        pct_chip.add_css_class("shadowcast-chip")
+        pct_chip.add_css_class("shadowcast-mono")
+        if status == "ACTIVE":
+            pct_chip.add_css_class("shadowcast-chip-shadow")
+        pct_chip.set_valign(Gtk.Align.CENTER)
+        top.append(pct_chip)
+
         badge = StatusBadge(status)
         top.append(badge)
         card.append(top)
 
-        # Row 2: URLs
-        urls_grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        urls_grid.set_homogeneous(True)
+        # Row 2: Inset directional Primary -> Shadow endpoint strip
+        endpoint_panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        endpoint_panel.add_css_class("shadowcast-inset-panel")
 
-        for label_text, url_val, color_cls in (
-            ("PRIMARY SERVICE", primary_url, "shadowcast-kpi-primary"),
-            ("SHADOW CANDIDATE", shadow_url, "shadowcast-kpi-shadow"),
-        ):
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        for idx, (label_text, url_val, color_cls, dot_cls) in enumerate((
+            ("PRIMARY SERVICE", primary_url, "shadowcast-kpi-primary", "shadowcast-dot-primary"),
+            ("SHADOW CANDIDATE", shadow_url, "shadowcast-kpi-shadow", "shadowcast-dot-shadow"),
+        )):
+            if idx == 1:
+                arrow = Gtk.Label(label="→")
+                arrow.add_css_class("shadowcast-flow-arrow")
+                arrow.set_valign(Gtk.Align.CENTER)
+                arrow.set_margin_top(14)
+                endpoint_panel.append(arrow)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            col.set_hexpand(True)
+
+            cap_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dot = Gtk.Box()
+            dot.add_css_class("shadowcast-dot")
+            dot.add_css_class(dot_cls)
+            dot.set_valign(Gtk.Align.CENTER)
             cap = Gtk.Label(label=label_text, xalign=0)
-            cap.add_css_class("shadowcast-label-dim")
+            cap.add_css_class("shadowcast-section-eyebrow")
             cap.add_css_class(color_cls)
+            cap_row.append(dot)
+            cap_row.append(cap)
 
             pill = Gtk.Label(label=url_val, xalign=0)
             pill.add_css_class("shadowcast-url-pill")
@@ -308,11 +394,11 @@ class SessionsPage(Gtk.Box):
             pill.set_tooltip_text(url_val)
             pill.set_selectable(True)
 
-            col.append(cap)
+            col.append(cap_row)
             col.append(pill)
-            urls_grid.append(col)
+            endpoint_panel.append(col)
 
-        card.append(urls_grid)
+        card.append(endpoint_panel)
 
         if cb_active or "TRIPPED" in status:
             cb_note = Gtk.Label(
@@ -325,14 +411,16 @@ class SessionsPage(Gtk.Box):
 
         # Row 3: Mirror Percentage Scale + Apply %
         slider_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        slider_box.add_css_class("shadowcast-inset-panel")
         slider_box.set_valign(Gtk.Align.CENTER)
 
         pct_caption = "Mirror %" if status != "PAUSED" else "Target % (paused at 0%)"
         pct_meta = Gtk.Label(label=pct_caption, xalign=0)
         pct_meta.add_css_class("shadowcast-label-muted")
-        pct_meta.set_size_request(145, -1)
+        pct_meta.set_size_request(152, -1)
 
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        scale.add_css_class("shadowcast-scale-shadow")
         scale.set_value(draft_pct)
         scale.set_draw_value(False)
         scale.set_hexpand(True)
@@ -340,6 +428,7 @@ class SessionsPage(Gtk.Box):
 
         val_lbl = Gtk.Label(label=f"{draft_pct}%", xalign=1)
         val_lbl.add_css_class("shadowcast-mono")
+        val_lbl.add_css_class("shadowcast-kpi-shadow")
         val_lbl.set_size_request(44, -1)
 
         apply_pct_btn = Gtk.Button(label="Apply %")

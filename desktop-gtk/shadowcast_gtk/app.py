@@ -33,6 +33,15 @@ def _load_css() -> None:
         )
 
 
+def _register_app_icons() -> None:
+    icons_dir = Path(__file__).resolve().parent / "assets" / "icons"
+    display = Gdk.Display.get_default()
+    if display is not None and icons_dir.exists():
+        icon_theme = Gtk.IconTheme.get_for_display(display)
+        icon_theme.add_search_path(str(icons_dir))
+    Gtk.Window.set_default_icon_name(APP_ID)
+
+
 class ShadowCastApplication(Adw.Application):
     """Native GNOME/Libadwaita application shell."""
 
@@ -46,6 +55,7 @@ class ShadowCastApplication(Adw.Application):
     def do_startup(self) -> None:  # noqa: N802 - GTK virtual method
         Adw.Application.do_startup(self)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        _register_app_icons()
         _load_css()
 
         quit_action = Gio.SimpleAction.new("quit", None)

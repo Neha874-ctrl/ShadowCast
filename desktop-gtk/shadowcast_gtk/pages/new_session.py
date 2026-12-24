@@ -54,7 +54,9 @@ class NewSessionPage(Gtk.Box):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
 
         # Page Header
-        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        header_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_box.set_hexpand(True)
         title = Gtk.Label(label="New Session & Pre-Flight", xalign=0)
         title.add_css_class("shadowcast-page-title")
         subtitle = Gtk.Label(
@@ -68,7 +70,39 @@ class NewSessionPage(Gtk.Box):
         subtitle.add_css_class("shadowcast-page-subtitle")
         title_box.append(title)
         title_box.append(subtitle)
-        root.append(title_box)
+        header_row.append(title_box)
+
+        ssrf_chip = Gtk.Label(label="SSRF Guarded")
+        ssrf_chip.add_css_class("shadowcast-chip")
+        ssrf_chip.add_css_class("shadowcast-chip-ok")
+        ssrf_chip.set_valign(Gtk.Align.CENTER)
+        header_row.append(ssrf_chip)
+        root.append(header_row)
+
+        # Compact workflow strip
+        steps_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        steps_strip.add_css_class("shadowcast-inset-panel")
+        for idx, (step_num, step_lbl, chip_cls) in enumerate((
+            ("1", "Configure Endpoints", "shadowcast-chip-primary"),
+            ("2", "Run Pre-Flight Check", "shadowcast-chip-shadow"),
+            ("3", "Create & Apply Policy", "shadowcast-chip-ok"),
+        )):
+            if idx > 0:
+                arr = Gtk.Label(label="→")
+                arr.add_css_class("shadowcast-flow-arrow")
+                steps_strip.append(arr)
+            pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            pill.set_hexpand(True)
+            pill.set_halign(Gtk.Align.CENTER)
+            num_badge = Gtk.Label(label=step_num)
+            num_badge.add_css_class("shadowcast-chip")
+            num_badge.add_css_class(chip_cls)
+            txt = Gtk.Label(label=step_lbl)
+            txt.add_css_class("shadowcast-label-muted")
+            pill.append(num_badge)
+            pill.append(txt)
+            steps_strip.append(pill)
+        root.append(steps_strip)
 
         # Form Group 1: Endpoints & Identity
         endpoints_group = Adw.PreferencesGroup()
@@ -118,12 +152,14 @@ class NewSessionPage(Gtk.Box):
         scale_ctrl.set_valign(Gtk.Align.CENTER)
         scale_ctrl.set_size_request(240, -1)
         self._mirror_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self._mirror_scale.add_css_class("shadowcast-scale-shadow")
         self._mirror_scale.set_value(25)
         self._mirror_scale.set_draw_value(False)
         self._mirror_scale.set_hexpand(True)
         self._mirror_val_lbl = Gtk.Label(label="25%", xalign=1)
         self._mirror_val_lbl.add_css_class("shadowcast-mono")
-        self._mirror_val_lbl.set_size_request(40, -1)
+        self._mirror_val_lbl.add_css_class("shadowcast-kpi-shadow")
+        self._mirror_val_lbl.set_size_request(42, -1)
         self._mirror_scale.connect(
             "value-changed",
             lambda sc: self._mirror_val_lbl.set_text(f"{int(round(sc.get_value()))}%"),
@@ -208,8 +244,8 @@ class NewSessionPage(Gtk.Box):
 
         pf_cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         pf_cols.set_homogeneous(True)
-        self._pri_result = self._build_probe_card("Primary (Baseline)", "shadowcast-kpi-primary")
-        self._shad_result = self._build_probe_card("Shadow (Candidate)", "shadowcast-kpi-shadow")
+        self._pri_result = self._build_probe_card("Primary (Baseline)", "shadowcast-kpi-primary", "shadowcast-accent-primary")
+        self._shad_result = self._build_probe_card("Shadow (Candidate)", "shadowcast-kpi-shadow", "shadowcast-accent-shadow")
         pf_cols.append(self._pri_result["box"])
         pf_cols.append(self._shad_result["box"])
         self._preflight_card.append(pf_cols)
@@ -220,12 +256,15 @@ class NewSessionPage(Gtk.Box):
         scroll.set_child(clamp)
         self.append(scroll)
 
-    def _build_probe_card(self, title: str, accent_cls: str) -> dict[str, Any]:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    def _build_probe_card(self, title: str, accent_cls: str, top_accent: str = "") -> dict[str, Any]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         box.add_css_class("shadowcast-metric-card")
+        if top_accent:
+            box.add_css_class(top_accent)
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         lbl = Gtk.Label(label=title, xalign=0)
+        lbl.add_css_class("shadowcast-section-title")
         lbl.add_css_class(accent_cls)
         lbl.set_hexpand(True)
         badge = StatusBadge("UNKNOWN")
@@ -303,10 +342,12 @@ class NewSessionPage(Gtk.Box):
             row.set_subtitle(internal_url)
 
             use_pri = Gtk.Button(label="Use Primary")
+            use_pri.add_css_class("shadowcast-btn-use-primary")
             use_pri.set_valign(Gtk.Align.CENTER)
             use_pri.connect("clicked", lambda _b, u=internal_url: self._primary_row.set_text(u))
 
             use_shad = Gtk.Button(label="Use Shadow")
+            use_shad.add_css_class("shadowcast-btn-use-shadow")
             use_shad.set_valign(Gtk.Align.CENTER)
             use_shad.connect("clicked", lambda _b, u=internal_url: self._shadow_row.set_text(u))
 

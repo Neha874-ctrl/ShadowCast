@@ -26,4 +26,4 @@ where = ["."]
 include = ["shadowcast_gtk*"]
 
 [tool.setuptools.package-data]
-shadowcast_gtk = ["styles/*.css"]
+shadowcast_gtk = ["styles/*.css", "assets/icons/hicolor/scalable/apps/*.svg"]

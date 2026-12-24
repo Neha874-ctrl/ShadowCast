@@ -1,284 +1,845 @@
-/* ShadowCast Cockpit — Matte dark GNOME / Libadwaita theme
- * Clean hierarchy, subtle hairline borders, zero neon or excessive gradients.
+/* ShadowCast Cockpit — Modern Dark Infrastructure Design System
+ * Inspired by Linear, Grafana, and high-craft observability consoles.
+ * Strictly visual styling — preserves 100% of GTK4/Libadwaita semantics.
  */
 
+/* -------------------------------------------------------------------------
+ * 1. Design Tokens
+ * ------------------------------------------------------------------------- */
+@define-color sc_bg               #0B0F14;
+@define-color sc_sidebar          #10151D;
+@define-color sc_header           #0D1219;
+@define-color sc_card             #151C26;
+@define-color sc_card_hover       #19222E;
+@define-color sc_card_muted       #121821;
+@define-color sc_inset            #0E131A;
+@define-color sc_border           #263244;
+@define-color sc_border_subtle    #1D2635;
+@define-color sc_border_strong    #33435A;
+
+@define-color sc_text             #F1F5F9;
+@define-color sc_text_secondary   #CBD5E1;
+@define-color sc_text_muted       #94A3B8;
+@define-color sc_text_dim         #64748B;
+
+@define-color sc_primary          #3B82F6;
+@define-color sc_primary_hover    #2563EB;
+@define-color sc_primary_soft     #60A5FA;
+@define-color sc_shadow           #A78BFA;
+@define-color sc_shadow_soft      #C4B5FD;
+
+@define-color sc_success          #22C55E;
+@define-color sc_success_soft     #4ADE80;
+@define-color sc_warning          #F59E0B;
+@define-color sc_warning_soft     #FBBF24;
+@define-color sc_danger           #EF4444;
+@define-color sc_danger_soft      #F87171;
+
+/* -------------------------------------------------------------------------
+ * 2. Global Base & Typography
+ * ------------------------------------------------------------------------- */
 window.shadowcast-window {
-    background-color: #121316;
-    color: #e6e8ec;
+    background-color: @sc_bg;
+    color: @sc_text;
+    font-family: "Inter", "Noto Sans", "Ubuntu", sans-serif;
+    font-size: 13px;
+}
+
+window.shadowcast-window separator {
+    background-color: @sc_border_subtle;
+}
+
+.shadowcast-headerbar {
+    background-color: @sc_header;
+    border-bottom: 1px solid @sc_border_subtle;
+    box-shadow: none;
+    min-height: 50px;
 }
 
 .shadowcast-sidebar {
-    background-color: #17191e;
-    border-right: 1px solid #262932;
+    background-color: @sc_sidebar;
+    border-right: 1px solid @sc_border_subtle;
+}
+
+.shadowcast-sidebar .shadowcast-headerbar {
+    background-color: @sc_sidebar;
+    border-bottom: 1px solid @sc_border_subtle;
+}
+
+.shadowcast-sidebar-section-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+    color: @sc_text_dim;
+    padding: 12px 16px 4px 16px;
 }
 
 .shadowcast-sidebar-list {
     background-color: transparent;
-    padding: 6px;
+    padding: 4px 8px 8px 8px;
 }
 
 .shadowcast-sidebar-list > row {
     border-radius: 8px;
     margin: 2px 0;
-    padding: 8px 10px;
-    color: #a3a9b6;
+    padding: 9px 12px;
+    color: @sc_text_muted;
+    font-size: 13px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
 .shadowcast-sidebar-list > row:hover {
-    background-color: rgba(255, 255, 255, 0.04);
-    color: #e6e8ec;
+    background-color: rgba(255, 255, 255, 0.045);
+    color: @sc_text;
 }
 
 .shadowcast-sidebar-list > row:selected {
-    background-color: #252934;
-    color: #f3f4f6;
+    background-color: rgba(59, 130, 246, 0.13);
+    border-color: rgba(59, 130, 246, 0.22);
+    border-left-color: @sc_primary;
+    color: #F8FAFC;
+    font-weight: 600;
 }
 
-.shadowcast-headerbar {
-    background-color: #15171c;
-    border-bottom: 1px solid #242730;
-    box-shadow: none;
+.shadowcast-sidebar-list > row:selected:hover {
+    background-color: rgba(59, 130, 246, 0.18);
 }
 
-.shadowcast-brand-mark {
-    background-color: #2b4c7e;
-    color: #eef2ff;
-    border-radius: 7px;
-    font-weight: 700;
-    font-size: 12px;
-    padding: 4px 7px;
-    letter-spacing: 0.5px;
+.shadowcast-sidebar-list > row image {
+    opacity: 0.85;
+}
+
+.shadowcast-sidebar-list > row:selected image {
+    color: @sc_primary_soft;
+    opacity: 1.0;
+}
+
+/* Brand lockup */
+.shadowcast-brand-logo {
+    background-color: transparent;
+}
+
+.shadowcast-header-title {
+    padding-left: 8px;
 }
 
 .shadowcast-brand-title {
-    font-weight: 600;
+    font-weight: 650;
     font-size: 14px;
-    color: #f1f3f5;
+    color: @sc_text;
+    letter-spacing: -0.15px;
 }
 
 .shadowcast-brand-subtitle {
-    font-size: 11px;
-    color: #7d8594;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: @sc_text_dim;
+    letter-spacing: 0.2px;
 }
 
-.shadowcast-card {
-    background-color: #1a1d24;
-    border: 1px solid #2a2e38;
-    border-radius: 10px;
-    padding: 16px;
-}
-
-.shadowcast-card-compact {
-    background-color: #1a1d24;
-    border: 1px solid #2a2e38;
-    border-radius: 10px;
-    padding: 12px 14px;
-}
-
-.shadowcast-metric-card {
-    background-color: #181b21;
-    border: 1px solid #282c36;
-    border-radius: 10px;
-    padding: 12px 14px;
-}
-
-.shadowcast-section-title {
-    font-size: 15px;
-    font-weight: 600;
-    color: #f1f3f5;
-}
-
+/* Page & section typography */
 .shadowcast-page-title {
-    font-size: 20px;
-    font-weight: 650;
-    color: #f5f6f8;
+    font-size: 21px;
+    font-weight: 700;
+    color: #F8FAFC;
+    letter-spacing: -0.35px;
 }
 
 .shadowcast-page-subtitle {
     font-size: 12.5px;
-    color: #8b92a1;
+    color: @sc_text_muted;
+}
+
+.shadowcast-section-title {
+    font-size: 14.5px;
+    font-weight: 650;
+    color: @sc_text;
+    letter-spacing: -0.1px;
+}
+
+.shadowcast-section-eyebrow {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    color: @sc_text_dim;
 }
 
 .shadowcast-label-muted {
     font-size: 11.5px;
-    color: #8b92a1;
+    color: @sc_text_muted;
 }
 
 .shadowcast-label-dim {
     font-size: 11px;
-    color: #6c7382;
+    color: @sc_text_dim;
 }
 
 .shadowcast-mono {
-    font-family: monospace;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Mono", monospace;
     font-feature-settings: "tnum";
+}
+
+/* -------------------------------------------------------------------------
+ * 3. Cards, Surfaces & Session State Variants
+ * ------------------------------------------------------------------------- */
+.shadowcast-card {
+    background-color: @sc_card;
+    border: 1px solid @sc_border;
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.shadowcast-card-compact {
+    background-color: @sc_card;
+    border: 1px solid @sc_border;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+
+.shadowcast-session-card:hover {
+    border-color: @sc_border_strong;
+    background-color: @sc_card_hover;
+}
+
+.shadowcast-session-active {
+    border-left: 3px solid @sc_success;
+    border-color: alpha(@sc_border, 1.0);
+    border-left-color: @sc_success;
+}
+
+.shadowcast-session-active:hover {
+    border-color: rgba(34, 197, 94, 0.45);
+    border-left-color: @sc_success;
+}
+
+.shadowcast-session-paused {
+    background-color: @sc_card_muted;
+    border-color: rgba(245, 158, 11, 0.24);
+    border-left: 3px solid @sc_warning;
+}
+
+.shadowcast-session-paused:hover {
+    border-color: rgba(245, 158, 11, 0.42);
+    border-left-color: @sc_warning;
+}
+
+.shadowcast-session-initialized {
+    border-left: 3px solid @sc_primary;
+}
+
+.shadowcast-session-initialized:hover {
+    border-color: rgba(59, 130, 246, 0.42);
+    border-left-color: @sc_primary;
+}
+
+.shadowcast-session-tripped {
+    background-color: rgba(239, 68, 68, 0.055);
+    border-color: rgba(239, 68, 68, 0.36);
+    border-left: 3px solid @sc_danger;
+}
+
+.shadowcast-session-tripped:hover {
+    border-color: rgba(239, 68, 68, 0.56);
+    border-left-color: @sc_danger;
+}
+
+/* Inset containers (endpoint strip, slider bar, summary strip) */
+.shadowcast-inset-panel {
+    background-color: @sc_inset;
+    border: 1px solid @sc_border_subtle;
+    border-radius: 9px;
+    padding: 10px 12px;
+}
+
+.shadowcast-stat-tile {
+    background-color: @sc_card;
+    border: 1px solid @sc_border;
+    border-radius: 10px;
+    padding: 10px 14px;
+}
+
+.shadowcast-stat-tile-value {
+    font-size: 18px;
+    font-weight: 700;
+    color: @sc_text;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Mono", monospace;
+    font-feature-settings: "tnum";
+}
+
+.shadowcast-stat-tile-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.45px;
+    color: @sc_text_dim;
+}
+
+/* KPI Metric Cards */
+.shadowcast-metric-card {
+    background-color: @sc_card;
+    border: 1px solid @sc_border;
+    border-radius: 10px;
+    padding: 13px 15px;
+    border-top: 2px solid @sc_border;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.shadowcast-metric-card:hover {
+    background-color: @sc_card_hover;
+    border-color: @sc_border_strong;
+}
+
+.shadowcast-accent-primary {
+    border-top-color: @sc_primary;
+}
+
+.shadowcast-accent-shadow {
+    border-top-color: @sc_shadow;
+}
+
+.shadowcast-accent-success {
+    border-top-color: @sc_success;
+}
+
+.shadowcast-accent-warning {
+    border-top-color: @sc_warning;
+}
+
+.shadowcast-accent-danger {
+    border-top-color: @sc_danger;
 }
 
 .shadowcast-kpi-label {
-    font-size: 11.5px;
-    color: #8b92a1;
-    font-weight: 500;
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.5px;
+    color: @sc_text_muted;
 }
 
 .shadowcast-kpi-value {
-    font-size: 22px;
-    font-weight: 650;
-    color: #f3f4f6;
-    font-family: monospace;
+    font-size: 23px;
+    font-weight: 700;
+    color: #F8FAFC;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Mono", monospace;
     font-feature-settings: "tnum";
+    letter-spacing: -0.5px;
 }
 
 .shadowcast-kpi-primary {
-    color: #7eb2f0;
+    color: @sc_primary_soft;
 }
 
 .shadowcast-kpi-shadow {
-    color: #b4a7f5;
+    color: @sc_shadow;
 }
 
 .shadowcast-kpi-ok {
-    color: #4ade80;
+    color: @sc_success_soft;
 }
 
 .shadowcast-kpi-warn {
-    color: #fbbf24;
+    color: @sc_warning_soft;
 }
 
 .shadowcast-kpi-error {
-    color: #f87171;
+    color: @sc_danger_soft;
 }
 
-/* Status pills */
+/* -------------------------------------------------------------------------
+ * 4. Status Badges, Chips & Dots
+ * ------------------------------------------------------------------------- */
 .shadowcast-badge {
     border-radius: 999px;
     padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.3px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.45px;
     border: 1px solid transparent;
 }
 
 .shadowcast-badge-active {
-    background-color: rgba(52, 211, 153, 0.12);
-    border-color: rgba(52, 211, 153, 0.28);
-    color: #4ade80;
+    background-color: rgba(34, 197, 94, 0.13);
+    border-color: rgba(34, 197, 94, 0.34);
+    color: #4ADE80;
 }
 
 .shadowcast-badge-paused {
-    background-color: rgba(251, 191, 36, 0.11);
-    border-color: rgba(251, 191, 36, 0.28);
-    color: #fbbf24;
+    background-color: rgba(245, 158, 11, 0.13);
+    border-color: rgba(245, 158, 11, 0.34);
+    color: #FCD34D;
 }
 
 .shadowcast-badge-initialized {
-    background-color: rgba(147, 197, 253, 0.11);
-    border-color: rgba(147, 197, 253, 0.25);
-    color: #93c5fd;
+    background-color: rgba(59, 130, 246, 0.14);
+    border-color: rgba(59, 130, 246, 0.34);
+    color: #93C5FD;
 }
 
 .shadowcast-badge-error {
-    background-color: rgba(248, 113, 113, 0.14);
-    border-color: rgba(248, 113, 113, 0.32);
-    color: #f87171;
+    background-color: rgba(239, 68, 68, 0.15);
+    border-color: rgba(239, 68, 68, 0.38);
+    color: #FCA5A5;
 }
 
 .shadowcast-badge-neutral {
-    background-color: rgba(148, 163, 184, 0.10);
-    border-color: rgba(148, 163, 184, 0.22);
-    color: #b4bccb;
+    background-color: rgba(148, 163, 184, 0.11);
+    border-color: rgba(148, 163, 184, 0.24);
+    color: #CBD5E1;
 }
 
-/* Inline comparison table */
-.shadowcast-compare-header {
-    background-color: #15181e;
-    border-bottom: 1px solid #2a2e38;
-    padding: 9px 14px;
+.shadowcast-chip {
+    background-color: #1D2635;
+    border: 1px solid @sc_border;
+    border-radius: 6px;
+    padding: 2px 8px;
     font-size: 11px;
-    font-weight: 600;
-    color: #8b92a1;
-    letter-spacing: 0.4px;
+    font-weight: 500;
+    color: @sc_text_secondary;
+}
+
+.shadowcast-chip-primary {
+    background-color: rgba(59, 130, 246, 0.12);
+    border-color: rgba(59, 130, 246, 0.3);
+    color: #93C5FD;
+}
+
+.shadowcast-chip-shadow {
+    background-color: rgba(167, 139, 250, 0.12);
+    border-color: rgba(167, 139, 250, 0.3);
+    color: #DDD6FE;
+}
+
+.shadowcast-chip-ok {
+    background-color: rgba(34, 197, 94, 0.1);
+    border-color: rgba(34, 197, 94, 0.28);
+    color: #86EFAC;
+}
+
+.shadowcast-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+}
+
+.shadowcast-dot-primary {
+    background-color: @sc_primary;
+}
+
+.shadowcast-dot-shadow {
+    background-color: @sc_shadow;
+}
+
+.shadowcast-dot-ok {
+    background-color: @sc_success;
+}
+
+.shadowcast-dot-warn {
+    background-color: @sc_warning;
+}
+
+.shadowcast-dot-error {
+    background-color: @sc_danger;
+}
+
+.shadowcast-dot-muted {
+    background-color: @sc_text_dim;
+}
+
+/* -------------------------------------------------------------------------
+ * 5. Endpoint Pills, Flow Arrow & Comparison Matrix
+ * ------------------------------------------------------------------------- */
+.shadowcast-url-pill {
+    background-color: @sc_bg;
+    border: 1px solid @sc_border_subtle;
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Mono", monospace;
+    font-size: 11.5px;
+    color: #E2E8F0;
+}
+
+.shadowcast-flow-arrow {
+    color: @sc_text_dim;
+    font-size: 15px;
+    font-weight: 700;
+    padding: 0 2px;
+}
+
+.shadowcast-compare-header {
+    background-color: @sc_inset;
+    border-top: 1px solid @sc_border_subtle;
+    border-bottom: 1px solid @sc_border;
+    border-radius: 7px 7px 0 0;
+    padding: 9px 14px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: @sc_text_muted;
+    letter-spacing: 0.55px;
 }
 
 .shadowcast-compare-row {
-    padding: 10px 14px;
-    border-bottom: 1px solid #232730;
+    padding: 11px 14px;
+    border-bottom: 1px solid @sc_border_subtle;
+    transition: background-color 120ms ease;
+}
+
+.shadowcast-compare-row:hover {
+    background-color: rgba(255, 255, 255, 0.025);
 }
 
 .shadowcast-compare-row:last-child {
     border-bottom: none;
 }
 
-.shadowcast-url-pill {
-    background-color: #12141a;
-    border: 1px solid #262a34;
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-family: monospace;
-    font-size: 11.5px;
-    color: #c8ceda;
-}
-
-.shadowcast-callout-error {
-    background-color: rgba(248, 113, 113, 0.09);
-    border: 1px solid rgba(248, 113, 113, 0.28);
+.shadowcast-anomaly-row {
+    background-color: rgba(239, 68, 68, 0.055);
+    border: 1px solid rgba(239, 68, 68, 0.24);
+    border-left: 3px solid @sc_danger;
     border-radius: 8px;
     padding: 10px 12px;
-    color: #fca5a5;
+}
+
+.shadowcast-anomaly-row:hover {
+    background-color: rgba(239, 68, 68, 0.085);
+}
+
+/* -------------------------------------------------------------------------
+ * 6. Callouts & Banners
+ * ------------------------------------------------------------------------- */
+.shadowcast-callout-error {
+    background-color: rgba(239, 68, 68, 0.09);
+    border: 1px solid rgba(239, 68, 68, 0.28);
+    border-left: 3px solid @sc_danger;
+    border-radius: 8px;
+    padding: 10px 13px;
+    color: #FECACA;
 }
 
 .shadowcast-callout-ok {
-    background-color: rgba(52, 211, 153, 0.08);
-    border: 1px solid rgba(52, 211, 153, 0.24);
+    background-color: rgba(34, 197, 94, 0.08);
+    border: 1px solid rgba(34, 197, 94, 0.26);
+    border-left: 3px solid @sc_success;
     border-radius: 8px;
-    padding: 10px 12px;
-    color: #86efac;
+    padding: 10px 13px;
+    color: #BBF7D0;
 }
 
 .shadowcast-callout-warn {
-    background-color: rgba(251, 191, 36, 0.08);
-    border: 1px solid rgba(251, 191, 36, 0.24);
+    background-color: rgba(245, 158, 11, 0.09);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    border-left: 3px solid @sc_warning;
     border-radius: 8px;
-    padding: 10px 12px;
-    color: #fde68a;
+    padding: 10px 13px;
+    color: #FDE68A;
+}
+
+.shadowcast-callout-info {
+    background-color: rgba(59, 130, 246, 0.08);
+    border: 1px solid rgba(59, 130, 246, 0.24);
+    border-left: 3px solid @sc_primary;
+    border-radius: 8px;
+    padding: 10px 13px;
+    color: #BFDBFE;
 }
 
 .shadowcast-separator {
-    background-color: #242730;
+    background-color: @sc_border_subtle;
     min-height: 1px;
 }
 
-.shadowcast-chip {
-    background-color: #20242d;
-    border: 1px solid #2f3441;
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 11px;
-    color: #b8c0cf;
+.shadowcast-sparkline-box {
+    background-color: @sc_inset;
+    border: 1px solid @sc_border_subtle;
+    border-radius: 9px;
 }
 
-.shadowcast-sparkline-box {
-    background-color: #14171c;
-    border: 1px solid #262a34;
+/* -------------------------------------------------------------------------
+ * 7. Interactive Controls (Buttons, Sliders, Switches, Inputs, Lists)
+ * ------------------------------------------------------------------------- */
+window.shadowcast-window button {
     border-radius: 8px;
+    border: 1px solid @sc_border;
+    background-color: #1C2533;
+    color: @sc_text_secondary;
+    font-weight: 500;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    box-shadow: none;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+window.shadowcast-window button:hover {
+    background-color: #243044;
+    border-color: @sc_border_strong;
+    color: #F8FAFC;
+}
+
+window.shadowcast-window button:active {
+    background-color: #17202D;
+    border-color: @sc_primary;
+}
+
+window.shadowcast-window button:disabled {
+    background-color: #131922;
+    border-color: @sc_border_subtle;
+    color: @sc_text_dim;
+    opacity: 0.65;
+}
+
+window.shadowcast-window button.flat,
+window.shadowcast-window headerbar button {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+window.shadowcast-window button.flat:hover,
+window.shadowcast-window headerbar button:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.08);
 }
 
 button.shadowcast-primary-btn {
-    background-color: #355ea8;
-    color: #f8fafc;
-    border-radius: 7px;
-    font-weight: 550;
+    background-color: @sc_primary;
+    border: 1px solid #60A5FA;
+    border-color: rgba(147, 197, 253, 0.35);
+    color: #FFFFFF;
+    border-radius: 8px;
+    font-weight: 600;
+    padding: 6px 14px;
 }
 
 button.shadowcast-primary-btn:hover {
-    background-color: #3f6cbf;
+    background-color: @sc_primary_hover;
+    border-color: rgba(147, 197, 253, 0.55);
+    color: #FFFFFF;
+}
+
+button.shadowcast-primary-btn:active {
+    background-color: #1D4ED8;
 }
 
 button.shadowcast-primary-btn:disabled {
-    background-color: #242832;
-    color: #6b7280;
+    background-color: #1A2332;
+    border-color: @sc_border_subtle;
+    color: @sc_text_dim;
 }
 
+button.shadowcast-btn-use-primary {
+    background-color: rgba(59, 130, 246, 0.12);
+    border-color: rgba(59, 130, 246, 0.3);
+    color: #93C5FD;
+    padding: 4px 10px;
+    font-size: 11.5px;
+}
+
+button.shadowcast-btn-use-primary:hover {
+    background-color: rgba(59, 130, 246, 0.22);
+    color: #DBEAFE;
+}
+
+button.shadowcast-btn-use-shadow {
+    background-color: rgba(167, 139, 250, 0.12);
+    border-color: rgba(167, 139, 250, 0.3);
+    color: #DDD6FE;
+    padding: 4px 10px;
+    font-size: 11.5px;
+}
+
+button.shadowcast-btn-use-shadow:hover {
+    background-color: rgba(167, 139, 250, 0.22);
+    color: #EDE9FE;
+}
+
+button.destructive-action {
+    background-color: rgba(239, 68, 68, 0.1);
+    border: 1px solid rgba(239, 68, 68, 0.32);
+    color: #FCA5A5;
+}
+
+button.destructive-action:hover {
+    background-color: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.52);
+    color: #FEE2E2;
+}
+
+button.destructive-action:active {
+    background-color: rgba(220, 38, 38, 0.3);
+}
+
+button.destructive-action:disabled {
+    background-color: #131922;
+    border-color: @sc_border_subtle;
+    color: @sc_text_dim;
+}
+
+/* Modernized Sliders */
+window.shadowcast-window scale trough {
+    background-color: #202B3B;
+    border: 1px solid @sc_border_subtle;
+    border-radius: 999px;
+    min-height: 6px;
+}
+
+window.shadowcast-window scale highlight {
+    background-color: @sc_primary;
+    border-radius: 999px;
+    min-height: 6px;
+}
+
+window.shadowcast-window scale.shadowcast-scale-shadow highlight {
+    background-color: @sc_shadow;
+}
+
+window.shadowcast-window scale slider {
+    background-color: #F8FAFC;
+    border: 2px solid @sc_primary;
+    border-radius: 999px;
+    min-width: 16px;
+    min-height: 16px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition: transform 100ms ease, border-color 120ms ease;
+}
+
+window.shadowcast-window scale.shadowcast-scale-shadow slider {
+    border-color: @sc_shadow;
+}
+
+window.shadowcast-window scale slider:hover {
+    background-color: #FFFFFF;
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.2);
+}
+
+window.shadowcast-window scale.shadowcast-scale-shadow slider:hover {
+    box-shadow: 0 0 0 4px rgba(167, 139, 250, 0.22);
+}
+
+window.shadowcast-window scale slider:disabled {
+    background-color: #475569;
+    border-color: #334155;
+    box-shadow: none;
+}
+
+/* Modernized Switches */
+window.shadowcast-window switch {
+    background-color: #222E3E;
+    border: 1px solid @sc_border;
+    border-radius: 999px;
+    min-height: 24px;
+    min-width: 44px;
+}
+
+window.shadowcast-window switch:checked {
+    background-color: @sc_primary;
+    border-color: rgba(147, 197, 253, 0.45);
+}
+
+window.shadowcast-window switch slider {
+    background-color: #F8FAFC;
+    border-radius: 999px;
+    margin: 2px;
+}
+
+/* Inputs, SearchEntry & DropDowns */
+window.shadowcast-window entry,
+window.shadowcast-window searchentry {
+    background-color: @sc_inset;
+    border: 1px solid @sc_border;
+    border-radius: 8px;
+    color: @sc_text;
+    min-height: 34px;
+    padding: 0 10px;
+}
+
+window.shadowcast-window entry:focus-within,
+window.shadowcast-window searchentry:focus-within {
+    border-color: @sc_primary;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
+}
+
+window.shadowcast-window dropdown > button {
+    background-color: @sc_inset;
+    border: 1px solid @sc_border;
+    border-radius: 8px;
+    color: @sc_text_secondary;
+    min-height: 34px;
+}
+
+window.shadowcast-window dropdown > button:hover {
+    background-color: @sc_card;
+    border-color: @sc_border_strong;
+}
+
+/* Libadwaita Preferences / Boxed Lists */
+window.shadowcast-window list.boxed-list {
+    background-color: @sc_card;
+    border: 1px solid @sc_border;
+    border-radius: 12px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+}
+
+window.shadowcast-window list.boxed-list > row {
+    background-color: transparent;
+    border-bottom: 1px solid @sc_border_subtle;
+    color: @sc_text;
+}
+
+window.shadowcast-window list.boxed-list > row:last-child {
+    border-bottom: none;
+}
+
+window.shadowcast-window list.boxed-list > row:hover {
+    background-color: rgba(255, 255, 255, 0.02);
+}
+
+window.shadowcast-window preferencesgroup > box > box > label.heading {
+    font-size: 13.5px;
+    font-weight: 650;
+    color: @sc_text;
+    letter-spacing: -0.1px;
+}
+
+window.shadowcast-window preferencesgroup > box > box > label.dim-label {
+    font-size: 12px;
+    color: @sc_text_muted;
+}
+
+/* Sidebar Connection Footer Card */
 .shadowcast-footer-meta {
-    border-top: 1px solid #242730;
-    padding: 10px 14px;
+    border-top: 1px solid @sc_border_subtle;
+    padding: 12px;
+}
+
+.shadowcast-footer-card {
+    background-color: @sc_inset;
+    border: 1px solid @sc_border_subtle;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+/* Banner polish */
+window.shadowcast-window banner revealer > widget {
+    background-color: rgba(239, 68, 68, 0.14);
+    border-bottom: 1px solid rgba(239, 68, 68, 0.32);
+    color: #FECACA;
+}
+
+/* Subtle scrollbar */
+window.shadowcast-window scrollbar slider {
+    background-color: rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+    min-width: 6px;
+}
+
+window.shadowcast-window scrollbar slider:hover {
+    background-color: rgba(148, 163, 184, 0.38);
+}
+
+/* Status page typography */
+window.shadowcast-window statuspage image.icon-dropshadow {
+    color: @sc_text_dim;
+    opacity: 0.7;
 }

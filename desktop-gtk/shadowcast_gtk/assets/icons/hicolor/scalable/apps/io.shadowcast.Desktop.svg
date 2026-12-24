@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <!-- Primary blue-to-violet gradient for the cloud silhouette -->
+    <linearGradient id="sc-cloud-stroke" x1="8" y1="14" x2="56" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#6D7DF8"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+
+    <!-- Soft translucent interior tint so the cloud reads cleanly on dark and light surfaces -->
+    <linearGradient id="sc-cloud-fill" x1="10" y1="14" x2="54" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Live primary traffic stream gradient (blue) -->
+    <linearGradient id="sc-primary-flow" x1="14" y1="33" x2="50" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+
+    <!-- Mirrored shadow traffic stream gradient (indigo to violet) -->
+    <linearGradient id="sc-shadow-flow" x1="20" y1="33" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Cloud silhouette (transparent outer background, no text or enclosing box) -->
+  <path
+    d="M17.5 41H16C10.753 41 6.5 36.747 6.5 31.5C6.5 26.827 9.874 22.942 14.324 22.148C16.216 15.165 22.589 10 30.167 10C38.805 10 45.887 16.693 46.506 25.174C52.104 25.622 56.5 30.304 56.5 36.017C56.5 38.77 54.268 41 51.517 41H47.5"
+    fill="url(#sc-cloud-fill)"
+    stroke="url(#sc-cloud-stroke)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Primary live traffic stream -->
+  <path
+    d="M15.5 33H46.5"
+    stroke="url(#sc-primary-flow)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+  <path
+    d="M41.5 28.2L47 33L41.5 37.8"
+    stroke="#60A5FA"
+    stroke-width="3.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Mirrored shadow traffic stream casting downward from the live stream -->
+  <path
+    d="M22.5 33C25.5 33 26.8 36.5 28.2 41.2C29.6 46 31.6 49.5 36.5 49.5H46.5"
+    stroke="url(#sc-shadow-flow)"
+    stroke-width="3.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M41.8 45L47 49.5L41.8 54"
+    stroke="#A78BFA"
+    stroke-width="3.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Mirror split node -->
+  <circle cx="22.5" cy="33" r="3.4" fill="#60A5FA" stroke="#0B0F14" stroke-width="1.2"/>
+</svg>
