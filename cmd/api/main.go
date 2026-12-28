@@ -257,11 +257,11 @@ func (s *APIServer) handleOverviewMetrics(w http.ResponseWriter, r *http.Request
 		window = "15m"
 	}
 
-	primaryRPS := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name!~"shadow.*"}[%s]))`, window))
-	shadowRPS := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~"shadow.*"}[%s]))`, window))
-	shadow2xx := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~"shadow.*",envoy_response_code_class="2"}[%s]))`, window))
-	shadow5xx := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~"shadow.*",envoy_response_code_class="5"}[%s]))`, window))
-	p95Latency := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=~"shadow.*"}[%s])) by (le))`, window))
+	primaryRPS := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name!~"(shadow|diferencia).*"}[%s]))`, window))
+	shadowRPS := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~"(shadow|diferencia).*"}[%s]))`, window))
+	shadow2xx := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~"(shadow|diferencia).*",envoy_response_code_class="2"}[%s]))`, window))
+	shadow5xx := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~"(shadow|diferencia).*",envoy_response_code_class="5"}[%s]))`, window))
+	p95Latency := s.queryPrometheusScalar(r.Context(), fmt.Sprintf(`histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name=~"(shadow|diferencia).*"}[%s])) by (le))`, window))
 
 	passRate := 100.0
 	if shadowRPS > 0 {

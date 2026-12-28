@@ -324,8 +324,8 @@ async def get_session_metrics(session_id: str, window: int = 300):
 async def get_session_timeseries(session_id: str, minutes: int = 15):
     if session_id not in SESSIONS:
         raise HTTPException(status_code=404, detail="Session not found")
-    pri_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name!~".*shadow.*"}[1m]))', minutes)
-    shad_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*shadow.*"}[1m]))', minutes)
+    pri_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name!~".*(shadow|diferencia).*"}[1m]))', minutes)
+    shad_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*(shadow|diferencia).*"}[1m]))', minutes)
     return {"session_id": session_id, "primary_rps": pri_series, "shadow_rps": shad_series}
 
 @app.get("/api/v1/anomalies", dependencies=[Depends(verify_bearer_token)])
@@ -343,8 +343,8 @@ async def circuit_breaker_watchdog():
         return
 
     err_query = (
-        'sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~".*shadow.*",envoy_response_code_class="5"}[10s]))'
-        ' / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*shadow.*"}[10s])), 0.001)'
+        'sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~".*(shadow|diferencia).*",envoy_response_code_class="5"}[10s]))'
+        ' / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*(shadow|diferencia).*"}[10s])), 0.001)'
     )
     err_rate = await prom_instant_query(err_query)
 

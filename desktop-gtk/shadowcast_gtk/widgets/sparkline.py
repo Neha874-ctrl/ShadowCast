@@ -156,56 +156,107 @@ class RpsChartWidget(Gtk.DrawingArea):
             y = pad_top + plot_h * (1.0 - val / max_val)
             return x, y
 
-        def _draw_series(points: list[tuple[float, float]], rgb: tuple[float, float, float]) -> None:
+        def _draw_series(
+            points: list[tuple[float, float]],
+            rgb: tuple[float, float, float],
+            *,
+            line_width: float,
+            dash: list[float],
+            area_alpha: float | None,
+            line_cap: int = cairo.LINE_CAP_ROUND,
+            hollow_marker: bool = False,
+        ) -> None:
             if not points:
                 return
             r, g, b = rgb
             coords = [_xy(ts, val) for ts, val in points]
 
-            if len(coords) == 1:
-                x, y = coords[0]
-                cr.set_source_rgba(r, g, b, 0.22)
-                cr.arc(x, y, 7.0, 0, 6.28318)
-                cr.fill()
+            cr.save()
+            try:
+                if len(coords) == 1:
+                    x, y = coords[0]
+                    if hollow_marker:
+                        cr.set_source_rgba(r, g, b, 1.0)
+                        cr.set_line_width(2.0)
+                        cr.set_dash([])
+                        cr.arc(x, y, 5.5, 0, 6.28318)
+                        cr.stroke()
+                    else:
+                        cr.set_source_rgba(r, g, b, 0.22)
+                        cr.arc(x, y, 7.0, 0, 6.28318)
+                        cr.fill()
+                        cr.set_source_rgba(r, g, b, 1.0)
+                        cr.arc(x, y, 3.5, 0, 6.28318)
+                        cr.fill()
+                    return
+
+                # Optional subtle area gradient fill (Primary only)
+                if area_alpha is not None and area_alpha > 0.0:
+                    base_y = pad_top + plot_h
+                    grad = cairo.LinearGradient(0, pad_top, 0, base_y)
+                    grad.add_color_stop_rgba(0.0, r, g, b, area_alpha)
+                    grad.add_color_stop_rgba(1.0, r, g, b, 0.01)
+                    cr.move_to(coords[0][0], base_y)
+                    for x, y in coords:
+                        cr.line_to(x, y)
+                    cr.line_to(coords[-1][0], base_y)
+                    cr.close_path()
+                    cr.set_source(grad)
+                    cr.fill()
+
+                # Crisp line stroke
                 cr.set_source_rgba(r, g, b, 1.0)
-                cr.arc(x, y, 3.5, 0, 6.28318)
-                cr.fill()
-                return
+                cr.set_line_width(line_width)
+                cr.set_dash(dash)
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                cr.set_line_cap(line_cap)
+                for idx, (x, y) in enumerate(coords):
+                    if idx == 0:
+                        cr.move_to(x, y)
+                    else:
+                        cr.line_to(x, y)
+                cr.stroke()
 
-            # Subtle area gradient fill
-            base_y = pad_top + plot_h
-            grad = cairo.LinearGradient(0, pad_top, 0, base_y)
-            grad.add_color_stop_rgba(0.0, r, g, b, 0.20)
-            grad.add_color_stop_rgba(1.0, r, g, b, 0.01)
-            cr.move_to(coords[0][0], base_y)
-            for x, y in coords:
-                cr.line_to(x, y)
-            cr.line_to(coords[-1][0], base_y)
-            cr.close_path()
-            cr.set_source(grad)
-            cr.fill()
-
-            # Crisp line stroke
-            cr.set_source_rgba(r, g, b, 0.96)
-            cr.set_line_width(2.2)
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            for idx, (x, y) in enumerate(coords):
-                if idx == 0:
-                    cr.move_to(x, y)
+                # Terminal point marker (always reset dash before drawing marker)
+                cr.set_dash([])
+                lx, ly = coords[-1]
+                if hollow_marker:
+                    cr.set_source_rgba(r, g, b, 1.0)
+                    cr.set_line_width(2.0)
+                    cr.arc(lx, ly, 4.8, 0, 6.28318)
+                    cr.stroke()
                 else:
-                    cr.line_to(x, y)
-            cr.stroke()
+                    cr.set_source_rgba(0.055, 0.075, 0.102, 1.0)
+                    cr.arc(lx, ly, 4.5, 0, 6.28318)
+                    cr.fill()
+                    cr.set_source_rgba(r, g, b, 1.0)
+                    cr.arc(lx, ly, 3.0, 0, 6.28318)
+                    cr.fill()
+            finally:
+                cr.restore()
 
-            # Terminal point marker
-            lx, ly = coords[-1]
-            cr.set_source_rgba(0.055, 0.075, 0.102, 1.0)
-            cr.arc(lx, ly, 4.5, 0, 6.28318)
-            cr.fill()
-            cr.set_source_rgba(r, g, b, 1.0)
-            cr.arc(lx, ly, 3.0, 0, 6.28318)
-            cr.fill()
+        same_end = False
+        if self._primary and self._shadow:
+            px, py = _xy(*self._primary[-1])
+            sx, sy = _xy(*self._shadow[-1])
+            same_end = abs(px - sx) < 1.5 and abs(py - sy) < 1.5
 
-        # Primary (#3B82F6) and Shadow (#A78BFA)
-        _draw_series(self._primary, (0.231, 0.510, 0.965))
-        _draw_series(self._shadow, (0.655, 0.545, 0.980))
+        # Draw Primary first: solid #3B82F6, 2.5px, subtle 15% blue fill
+        _draw_series(
+            self._primary,
+            (0.231, 0.510, 0.965),
+            line_width=2.5,
+            dash=[],
+            area_alpha=0.15,
+            line_cap=cairo.LINE_CAP_ROUND,
+        )
+        # Draw Shadow second: dashed [6, 4] #A855F7, 2.0px, no fill so Primary stays visible
+        _draw_series(
+            self._shadow,
+            (0.659, 0.333, 0.969),
+            line_width=2.0,
+            dash=[6.0, 4.0],
+            area_alpha=None,
+            line_cap=cairo.LINE_CAP_BUTT,
+            hollow_marker=same_end,
+        )
