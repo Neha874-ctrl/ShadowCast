@@ -23,6 +23,8 @@ import (
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
 )
 
+const errorKey = "error"
+
 var scheme = runtime.NewScheme()
 
 func init() {
@@ -127,7 +129,7 @@ func (s *APIServer) handleListServices(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.k8sClient.List(r.Context(), &svcList, opts...); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{errorKey: err.Error()})
 		return
 	}
 
@@ -151,7 +153,7 @@ func (s *APIServer) handleListServices(w http.ResponseWriter, r *http.Request) {
 func (s *APIServer) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 	var policyList trafficv1alpha1.ShadowPolicyList
 	if err := s.k8sClient.List(r.Context(), &policyList); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, policyList.Items)
@@ -161,15 +163,15 @@ func (s *APIServer) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 func (s *APIServer) handleCreatePolicy(w http.ResponseWriter, r *http.Request) {
 	var req CreatePolicyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{errorKey: "invalid JSON payload"})
 		return
 	}
 	if req.Name == "" || req.SourceService == "" || req.TargetService == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name, sourceService, and targetService are required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{errorKey: "name, sourceService, and targetService are required"})
 		return
 	}
 	if req.MirrorPercentage < 0 || req.MirrorPercentage > 100 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mirrorPercentage must be between 0 and 100"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{errorKey: "mirrorPercentage must be between 0 and 100"})
 		return
 	}
 	if req.Namespace == "" {
@@ -191,7 +193,7 @@ func (s *APIServer) handleCreatePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.k8sClient.Create(r.Context(), policy); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusCreated, policy)
@@ -204,19 +206,19 @@ func (s *APIServer) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
 
 	var req UpdatePolicyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{errorKey: "invalid JSON payload"})
 		return
 	}
 
 	var policy trafficv1alpha1.ShadowPolicy
 	if err := s.k8sClient.Get(r.Context(), types.NamespacedName{Namespace: ns, Name: name}, &policy); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]string{errorKey: err.Error()})
 		return
 	}
 
 	if req.MirrorPercentage != nil {
 		if *req.MirrorPercentage < 0 || *req.MirrorPercentage > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mirrorPercentage must be between 0 and 100"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{errorKey: "mirrorPercentage must be between 0 and 100"})
 			return
 		}
 		policy.Spec.MirrorPercentage = *req.MirrorPercentage
@@ -226,7 +228,7 @@ func (s *APIServer) handleUpdatePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.k8sClient.Update(r.Context(), &policy); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, policy)
@@ -244,7 +246,7 @@ func (s *APIServer) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if err := s.k8sClient.Delete(r.Context(), policy); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{errorKey: err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": name})
@@ -289,7 +291,11 @@ func (s *APIServer) queryPrometheusScalar(ctx context.Context, promQL string) fl
 	if err != nil {
 		return 0
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Printf("Failed to close Prometheus response body: %v", closeErr)
+		}
+	}()
 
 	body, _ := io.ReadAll(resp.Body)
 	var parsed struct {
