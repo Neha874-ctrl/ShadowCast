@@ -251,7 +251,15 @@ async def create_session(req: SessionCreateRequest):
 
 @app.get("/api/v1/sessions", dependencies=[Depends(verify_bearer_token)])
 async def list_sessions():
-    return list(SESSIONS.values())
+    result = []
+    for session in SESSIONS.values():
+        if session.get("grafana_url"):
+            copy = dict(session)
+            copy["grafana_url"] = build_grafana_url(session)
+            result.append(copy)
+        else:
+            result.append(session)
+    return result
 
 @app.get("/api/v1/sessions/{session_id}", dependencies=[Depends(verify_bearer_token)])
 async def get_session(session_id: str):

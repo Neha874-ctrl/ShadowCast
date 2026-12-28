@@ -36,7 +36,7 @@ GRAFANA_SVC="${SHADOWCAST_GRAFANA_SVC:-grafana}"
 GRAFANA_LOCAL_PORT="${SHADOWCAST_GRAFANA_PORT:-3000}"
 GRAFANA_REMOTE_PORT="${SHADOWCAST_GRAFANA_REMOTE_PORT:-80}"
 
-BACKEND_HOST="${SHADOWCAST_BACKEND_HOST:-127.0.0.1}"
+BACKEND_HOST="${SHADOWCAST_BACKEND_HOST:-0.0.0.0}"
 BACKEND_UVICORN="$PROJECT_DIR/backend/.venv/bin/uvicorn"
 GTK_BIN="$PROJECT_DIR/desktop-gtk/.venv/bin/shadowcast-gtk"
 
@@ -158,7 +158,7 @@ port_is_listening() {
   python3 - "$port" <<'PY'
 import socket, sys
 port = int(sys.argv[1])
-for host, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+for host, family in (("0.0.0.0", socket.AF_INET), ("::1", socket.AF_INET6)):
     try:
         with socket.socket(family, socket.SOCK_STREAM) as s:
             s.settimeout(0.3)
@@ -264,7 +264,7 @@ print("" if val is None else str(val).strip())
 PY
 }
 
-SERVER_URL="$(read_cfg_val server_url "http://127.0.0.1:8000")"
+SERVER_URL="$(read_cfg_val server_url "http://0.0.0.0:8000")"
 BACKEND_PORT="$(python3 - "$SERVER_URL" <<'PY'
 import sys
 from urllib.parse import urlparse
@@ -277,7 +277,7 @@ else:
     print(80)
 PY
 )"
-BACKEND_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/healthz"
+BACKEND_HEALTH_URL="http://0.0.0.0:${BACKEND_PORT}/healthz"
 
 # --- Step 1: Verify Kubernetes API & required workloads ---
 log "INFO" "Checking Kubernetes cluster connectivity..."
@@ -291,16 +291,16 @@ check_deployment_ready "grafana"
 
 # --- Step 2: Start required port-forwards (skip/reuse if already healthy) ---
 start_port_forward_service "Prometheus" "$PROM_SVC" "$PROM_LOCAL_PORT" \
-  "http://127.0.0.1:${PROM_LOCAL_PORT}/-/ready" "$LOG_PROM" \
+  "http://0.0.0.0:${PROM_LOCAL_PORT}/-/ready" "$LOG_PROM" \
   "${PROM_LOCAL_PORT}:${PROM_REMOTE_PORT}"
 
 start_port_forward_service "Envoy" "$ENVOY_SVC" "$ENVOY_ADMIN_LOCAL_PORT" \
-  "http://127.0.0.1:${ENVOY_ADMIN_LOCAL_PORT}/ready" "$LOG_ENVOY" \
+  "http://0.0.0.0:${ENVOY_ADMIN_LOCAL_PORT}/ready" "$LOG_ENVOY" \
   "${ENVOY_INGRESS_LOCAL_PORT}:${ENVOY_INGRESS_REMOTE_PORT}" \
   "${ENVOY_ADMIN_LOCAL_PORT}:${ENVOY_ADMIN_REMOTE_PORT}"
 
 start_port_forward_service "Grafana" "$GRAFANA_SVC" "$GRAFANA_LOCAL_PORT" \
-  "http://127.0.0.1:${GRAFANA_LOCAL_PORT}/api/health" "$LOG_GRAFANA" \
+  "http://0.0.0.0:${GRAFANA_LOCAL_PORT}/api/health" "$LOG_GRAFANA" \
   "${GRAFANA_LOCAL_PORT}:${GRAFANA_REMOTE_PORT}"
 
 # --- Step 3: Start FastAPI backend (reuse only if already healthy) ---
@@ -321,8 +321,8 @@ else
   env \
     SHADOWCAST_API_TOKEN="$api_token" \
     SHADOWCAST_NAMESPACE="$K8S_NAMESPACE" \
-    PROMETHEUS_URL="http://127.0.0.1:${PROM_LOCAL_PORT}" \
-    GRAFANA_URL="http://127.0.0.1:${GRAFANA_LOCAL_PORT}" \
+    PROMETHEUS_URL="http://0.0.0.0:${PROM_LOCAL_PORT}" \
+    GRAFANA_URL="http://0.0.0.0:${GRAFANA_LOCAL_PORT}" \
     "$BACKEND_UVICORN" app.main:app \
       --app-dir "$PROJECT_DIR/backend" \
       --host "$BACKEND_HOST" \

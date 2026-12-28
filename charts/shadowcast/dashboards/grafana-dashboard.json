@@ -57,7 +57,7 @@
       {
         "current": { "selected": false, "text": "All", "value": "$__all" },
         "datasource": { "type": "prometheus", "uid": "prometheus" },
-        "definition": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, primary_host)",
+        "definition": "label_values(envoy_cluster_upstream_rq_total{job=\"shadowcast-active-sessions\", session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\"}, envoy_cluster_name)",
         "hide": 0,
         "includeAll": true,
         "allValue": ".*",
@@ -66,7 +66,7 @@
         "name": "primary_host",
         "options": [],
         "query": {
-          "query": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, primary_host)",
+          "query": "label_values(envoy_cluster_upstream_rq_total{job=\"shadowcast-active-sessions\", session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\"}, envoy_cluster_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -78,7 +78,7 @@
       {
         "current": { "selected": false, "text": "All", "value": "$__all" },
         "datasource": { "type": "prometheus", "uid": "prometheus" },
-        "definition": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, shadow_host)",
+        "definition": "label_values(envoy_cluster_upstream_rq_total{job=\"shadowcast-active-sessions\", session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\"}, envoy_cluster_name)",
         "hide": 0,
         "includeAll": true,
         "allValue": ".*",
@@ -87,7 +87,7 @@
         "name": "shadow_host",
         "options": [],
         "query": {
-          "query": "label_values(shadowcast_session_state{session_id=~\"$session_id\"}, shadow_host)",
+          "query": "label_values(envoy_cluster_upstream_rq_total{job=\"shadowcast-active-sessions\", session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\"}, envoy_cluster_name)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 2,
@@ -110,7 +110,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "max(shadowcast_session_state{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "expr": "max(shadowcast_session_state{session_id=~\"$session_id\"})",
           "legendFormat": "Session State",
           "range": true,
           "refId": "A"
@@ -162,7 +162,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "max(shadowcast_session_mirror_percentage{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "expr": "max(shadowcast_session_mirror_percentage{session_id=~\"$session_id\"})",
           "legendFormat": "Effective Mirror %",
           "range": true,
           "refId": "A"
@@ -202,7 +202,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "max(shadowcast_session_circuit_breaker_tripped{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "expr": "max(shadowcast_session_circuit_breaker_tripped{session_id=~\"$session_id\"})",
           "legendFormat": "CB Tripped",
           "range": true,
           "refId": "A"
@@ -249,7 +249,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m]))",
+          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\"}[1m]))",
           "legendFormat": "Primary (Baseline)",
           "range": true,
           "refId": "A"
@@ -257,7 +257,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m]))",
+          "expr": "sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m]))",
           "legendFormat": "Shadow (Candidate)",
           "range": true,
           "refId": "B"
@@ -291,7 +291,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])), 0.001)",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\"}[1m])), 0.001)",
           "legendFormat": "Primary 2xx %",
           "range": true,
           "refId": "A"
@@ -299,7 +299,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])), 0.001)",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\", envoy_response_code_class=\"2\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m])), 0.001)",
           "legendFormat": "Shadow 2xx %",
           "range": true,
           "refId": "B"
@@ -335,7 +335,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\"}[1m])) by (le))",
           "legendFormat": "Primary P50",
           "range": true,
           "refId": "A"
@@ -343,7 +343,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\"}[1m])) by (le))",
           "legendFormat": "Primary P95",
           "range": true,
           "refId": "B"
@@ -351,7 +351,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name!~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name!~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$primary_host\"}[1m])) by (le))",
           "legendFormat": "Primary P99",
           "range": true,
           "refId": "C"
@@ -359,7 +359,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m])) by (le))",
           "legendFormat": "Shadow P50",
           "range": true,
           "refId": "D"
@@ -367,7 +367,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m])) by (le))",
           "legendFormat": "Shadow P95",
           "range": true,
           "refId": "E"
@@ -375,7 +375,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])) by (le))",
+          "expr": "histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m])) by (le))",
           "legendFormat": "Shadow P99",
           "range": true,
           "refId": "F"
@@ -400,7 +400,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\", envoy_response_code_class=\"5\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\", envoy_cluster_name=~\".*shadow.*\"}[1m])), 0.001)",
+          "expr": "100 * sum(rate(envoy_cluster_upstream_rq_xx{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\", envoy_response_code_class=\"5\"}[1m])) / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{session_id=~\"$session_id\", envoy_cluster_name=~\".*(shadow|diferencia).*\", envoy_cluster_name=~\"$shadow_host\"}[1m])), 0.001)",
           "legendFormat": "Shadow 5xx %",
           "range": true,
           "refId": "A"
@@ -461,7 +461,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "sum(rate(diferencia_mismatches_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"}[1m]))",
+          "expr": "sum(rate(diferencia_mismatches_total{session_id=~\"$session_id\"}[1m]))",
           "legendFormat": "Mismatch Rate (req/s)",
           "range": true,
           "refId": "A"
@@ -469,7 +469,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "editorMode": "code",
-          "expr": "sum(diferencia_mismatches_total{session_id=~\"$session_id\", primary_host=~\"$primary_host\", shadow_host=~\"$shadow_host\"})",
+          "expr": "sum(diferencia_mismatches_total{session_id=~\"$session_id\"})",
           "legendFormat": "Total Mismatches (cumulative)",
           "range": true,
           "refId": "B"

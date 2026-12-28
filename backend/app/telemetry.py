@@ -1,6 +1,12 @@
 from urllib.parse import urlencode, urlparse
 import httpx
-from .config import PROMETHEUS_URL, GRAFANA_URL, GRAFANA_DASHBOARD_UID, GRAFANA_ORG_ID
+from .config import (
+    PROMETHEUS_URL,
+    GRAFANA_URL,
+    GRAFANA_DASHBOARD_UID,
+    GRAFANA_ORG_ID,
+    ENVOY_SHADOW_CLUSTER,
+)
 
 async def prom_instant_query(query: str) -> float:
     try:
@@ -33,10 +39,27 @@ async def prom_range_query(query: str, minutes: int = 15, step: str = "15s") -> 
     except Exception:
         return []
 
+def _resolve_envoy_clusters(session: dict) -> tuple[str, str]:
+    """Map session URLs to the short cluster names exported by Envoy."""
+    pri_hostname = (urlparse(session["primary_url"]).hostname or "").lower()
+    shad_hostname = (urlparse(session["shadow_url"]).hostname or "").lower()
+
+    if pri_hostname.endswith(".svc.cluster.local") or pri_hostname.endswith(".svc"):
+        pri_cluster = pri_hostname.split(".")[0]
+    else:
+        pri_cluster = pri_hostname
+
+    if shad_hostname.endswith(".svc.cluster.local") or shad_hostname.endswith(".svc"):
+        shad_cluster = ENVOY_SHADOW_CLUSTER
+    else:
+        shad_cluster = shad_hostname
+
+    return pri_cluster, shad_cluster
+
+
 def build_grafana_url(session: dict) -> str:
     """Build a properly URL-encoded Grafana deep link for the shadowcast-live dashboard."""
-    pri_host = urlparse(session["primary_url"]).netloc
-    shad_host = urlparse(session["shadow_url"]).netloc
+    pri_host, shad_host = _resolve_envoy_clusters(session)
     params = urlencode(
         {
             "orgId": GRAFANA_ORG_ID,
@@ -49,7 +72,7 @@ def build_grafana_url(session: dict) -> str:
         }
     )
     base = GRAFANA_URL.rstrip("/")
-    return f"{base}/d/{GRAFANA_DASHBOARD_UID}/{GRAFANA_DASHBOARD_UID}?{params}"
+    return f"{base}/d/{GRAFANA_DASHBOARD_UID}/shadowcast-live-traffic-observability?{params}"
 
 async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
     w = f"{window_sec}s"
