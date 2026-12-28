@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# ShadowCast Cockpit — Standalone Desktop Application Launcher & Service Lifecycle Manager
+# ShadowCast Cockpit — Complete One-Click Desktop Stack Launcher & Lifecycle Manager
 #
-# Manages startup and safe, ownership-tracked shutdown of:
-#   - Prometheus port-forward  (svc/prometheus-service  9090:9090)
-#   - Envoy port-forward       (svc/envoy-service       10001:10001, 9901:9901)
-#   - Grafana port-forward     (svc/grafana             3000:80)
-#   - FastAPI control plane    (backend/.venv/bin/uvicorn app.main:app)
-#   - ShadowCast Cockpit GTK4  (desktop-gtk/.venv/bin/shadowcast-gtk)
+# Automatically starts (if not already healthy) and cleanly stops (only processes
+# owned by this launcher):
+#   1. FastAPI Control Plane    (uvicorn app.main:app --host 0.0.0.0 --port 8000)
+#   2. Go Kubernetes Operator   (go run ./cmd/main.go --metrics-bind-address=:8082 --metrics-secure=false)
+#   3. Kubernetes port-forwards (Prometheus :9090, Envoy :10001/:9901, Grafana :3000->80)
+#   4. ShadowCast Cockpit GTK4  (desktop-gtk/.venv/bin/shadowcast-gtk)
+#
+# Traffic generation is intentionally NOT started automatically.
 #
 # Safety guarantees:
-#   - Never kills pre-existing services or unrelated uvicorn/kubectl processes.
+#   - Uses process groups (setsid) so stopping `go run` also stops its compiled child.
+#   - Never uses blind `pkill -f "go-build/.*/main"` or kills unrelated processes.
+#   - Never stops pre-existing services that were already running before launch.
 #   - Never stops or deletes Kubernetes pods, deployments, services, or clusters.
 #   - Never logs or prints API tokens or credentials.
 
@@ -37,48 +41,63 @@ GRAFANA_LOCAL_PORT="${SHADOWCAST_GRAFANA_PORT:-3000}"
 GRAFANA_REMOTE_PORT="${SHADOWCAST_GRAFANA_REMOTE_PORT:-80}"
 
 BACKEND_HOST="${SHADOWCAST_BACKEND_HOST:-0.0.0.0}"
+OPERATOR_PROBE_PORT="${SHADOWCAST_OPERATOR_PROBE_PORT:-8081}"
+OPERATOR_METRICS_PORT="${SHADOWCAST_OPERATOR_METRICS_PORT:-8082}"
+
 BACKEND_UVICORN="$PROJECT_DIR/backend/.venv/bin/uvicorn"
 GTK_BIN="$PROJECT_DIR/desktop-gtk/.venv/bin/shadowcast-gtk"
 
-LOG_LAUNCHER="$STATE_DIR/launcher.log"
-LOG_BACKEND="$STATE_DIR/backend.log"
+LOG_LAUNCHER="${SHADOWCAST_LAUNCHER_LOG:-$STATE_DIR/launcher.log}"
+LOG_BACKEND="${SHADOWCAST_BACKEND_LOG:-/tmp/shadowcast-backend.log}"
+LOG_OPERATOR="${SHADOWCAST_OPERATOR_LOG:-/tmp/shadowcast-operator.log}"
 LOG_PROM="$STATE_DIR/prometheus-pf.log"
 LOG_ENVOY="$STATE_DIR/envoy-pf.log"
 LOG_GRAFANA="$STATE_DIR/grafana-pf.log"
 LOCK_FILE="$STATE_DIR/launcher.lock"
 
+HEALTH_TIMEOUT_SEC="${SHADOWCAST_HEALTH_TIMEOUT:-20}"
+
 mkdir -p "$STATE_DIR"
 
-# --- Process ownership tracking ---
-declare -a CHILD_PIDS=()
-declare -a CHILD_NAMES=()
+# --- Explicit PID & ownership tracking ---
+BACKEND_PID=""
+OPERATOR_PID=""
+PROM_PF_PID=""
+ENVOY_PF_PID=""
+GRAFANA_PF_PID=""
+
+declare -a OWNED_PIDS=()
+declare -a OWNED_NAMES=()
+declare -a OWNED_PGROUPS=() # "1" if started with setsid (kill -$pid), else "0"
 CLEANED_UP=0
 
 log() {
   local level="$1"; shift
-  local line
-  line="[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $*"
-  printf '%s\n' "$line" >> "$LOG_LAUNCHER"
+  local msg="[ShadowCast] $*"
+  local file_line="[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $msg"
+  printf '%s\n' "$file_line" >> "$LOG_LAUNCHER"
   if [[ -t 2 ]]; then
-    printf '%s\n' "$line" >&2
+    printf '%s\n' "$msg" >&2
   fi
 }
 
 notify_error() {
   local msg="$1"
   log "ERROR" "$msg"
-  if command -v zenity >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-    zenity --error --title="ShadowCast Cockpit — Startup Error" --width=460 \
-      --text="$msg\n\nLogs: $STATE_DIR" >/dev/null 2>&1 || true
-  elif command -v notify-send >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-    notify-send -u critical -a "ShadowCast Cockpit" "ShadowCast Startup Error" "$msg" >/dev/null 2>&1 || true
+  if [[ "${SHADOWCAST_NO_DIALOG:-0}" != "1" ]]; then
+    if command -v zenity >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+      zenity --error --title="ShadowCast Cockpit — Startup Error" --width=500 \
+        --text="$msg\n\nLogs:\n• $LOG_LAUNCHER\n• $LOG_BACKEND\n• $LOG_OPERATOR" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+      notify-send -u critical -a "ShadowCast Cockpit" "ShadowCast Startup Error" "$msg" >/dev/null 2>&1 || true
+    fi
   fi
 }
 
 notify_info() {
   local msg="$1"
   log "INFO" "$msg"
-  if command -v notify-send >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  if [[ "${SHADOWCAST_NO_DIALOG:-0}" != "1" ]] && command -v notify-send >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
     notify-send -a "ShadowCast Cockpit" "ShadowCast Cockpit" "$msg" >/dev/null 2>&1 || true
   fi
 }
@@ -88,6 +107,37 @@ fail() {
   exit 1
 }
 
+register_owned() {
+  local name="$1"
+  local pid="$2"
+  local is_pgroup="${3:-0}"
+  OWNED_NAMES+=("$name")
+  OWNED_PIDS+=("$pid")
+  OWNED_PGROUPS+=("$is_pgroup")
+  log "INFO" "Started $name (pid=$pid, pgroup=$is_pgroup)"
+}
+
+stop_owned_target() {
+  local pid="$1"
+  local is_pgroup="$2"
+  local sig="$3"
+  if [[ "$is_pgroup" == "1" ]]; then
+    kill "-$sig" -- "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true
+  else
+    kill "-$sig" "$pid" 2>/dev/null || true
+  fi
+}
+
+target_alive() {
+  local pid="$1"
+  local is_pgroup="$2"
+  if [[ "$is_pgroup" == "1" ]]; then
+    kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null
+  else
+    kill -0 "$pid" 2>/dev/null
+  fi
+}
+
 cleanup() {
   local exit_code=$?
   if (( CLEANED_UP == 1 )); then
@@ -95,30 +145,32 @@ cleanup() {
   fi
   CLEANED_UP=1
 
-  if (( ${#CHILD_PIDS[@]} > 0 )); then
-    log "INFO" "Cleaning up ${#CHILD_PIDS[@]} launcher-owned process(es)..."
-    # Terminate in reverse startup order (backend first, then port-forwards)
-    local i pid name waited
-    for (( i = ${#CHILD_PIDS[@]} - 1; i >= 0; i-- )); do
-      pid="${CHILD_PIDS[$i]}"
-      name="${CHILD_NAMES[$i]}"
-      if kill -0 "$pid" 2>/dev/null; then
+  if (( ${#OWNED_PIDS[@]} > 0 )); then
+    log "INFO" "Stopping ${#OWNED_PIDS[@]} launcher-owned process(es)..."
+    local i pid name is_pgroup waited
+
+    for (( i = ${#OWNED_PIDS[@]} - 1; i >= 0; i-- )); do
+      pid="${OWNED_PIDS[$i]}"
+      name="${OWNED_NAMES[$i]}"
+      is_pgroup="${OWNED_PGROUPS[$i]}"
+      if target_alive "$pid" "$is_pgroup"; then
         log "INFO" "Stopping $name (pid=$pid)"
-        kill -TERM "$pid" 2>/dev/null || true
+        stop_owned_target "$pid" "$is_pgroup" "TERM"
       fi
     done
 
-    for (( i = ${#CHILD_PIDS[@]} - 1; i >= 0; i-- )); do
-      pid="${CHILD_PIDS[$i]}"
-      name="${CHILD_NAMES[$i]}"
+    for (( i = ${#OWNED_PIDS[@]} - 1; i >= 0; i-- )); do
+      pid="${OWNED_PIDS[$i]}"
+      name="${OWNED_NAMES[$i]}"
+      is_pgroup="${OWNED_PGROUPS[$i]}"
       waited=0
-      while kill -0 "$pid" 2>/dev/null && (( waited < 50 )); do
+      while target_alive "$pid" "$is_pgroup" && (( waited < 50 )); do
         sleep 0.1
         waited=$(( waited + 1 ))
       done
-      if kill -0 "$pid" 2>/dev/null; then
+      if target_alive "$pid" "$is_pgroup"; then
         log "WARN" "$name (pid=$pid) did not exit gracefully; sending SIGKILL"
-        kill -KILL "$pid" 2>/dev/null || true
+        stop_owned_target "$pid" "$is_pgroup" "KILL"
       fi
       wait "$pid" 2>/dev/null || true
       log "INFO" "Stopped $name (pid=$pid)"
@@ -127,7 +179,7 @@ cleanup() {
     log "INFO" "No launcher-owned background processes to stop."
   fi
 
-  log "INFO" "=== ShadowCast Cockpit session ended (exit=$exit_code) ==="
+  log "INFO" "ShadowCast Cockpit session ended (exit=$exit_code)."
   return "$exit_code"
 }
 
@@ -142,32 +194,49 @@ if ! flock -n 9; then
   exit 0
 fi
 
-log "INFO" "=== ShadowCast Cockpit session started ==="
+log "INFO" "=== ShadowCast Cockpit stack startup ==="
 log "INFO" "Project dir: $PROJECT_DIR | Namespace: $K8S_NAMESPACE"
 
 # --- Pre-checks ---
+[[ -d "$PROJECT_DIR" ]] || fail "Project directory not found at $PROJECT_DIR"
 [[ -x "$GTK_BIN" ]] || fail "GTK4 desktop executable not found at $GTK_BIN"
 [[ -x "$BACKEND_UVICORN" ]] || fail "FastAPI uvicorn executable not found at $BACKEND_UVICORN"
 command -v kubectl >/dev/null 2>&1 || fail "kubectl is not installed or not in PATH."
 command -v curl >/dev/null 2>&1 || fail "curl is not installed or not in PATH."
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or not in PATH."
+command -v go >/dev/null 2>&1 || fail "go is not installed or not in PATH."
+command -v ss >/dev/null 2>&1 || fail "ss (iproute2) is not installed or not in PATH."
 
 # --- Helpers ---
 port_is_listening() {
   local port="$1"
-  python3 - "$port" <<'PY'
-import socket, sys
-port = int(sys.argv[1])
-for host, family in (("0.0.0.0", socket.AF_INET), ("::1", socket.AF_INET6)):
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as s:
-            s.settimeout(0.3)
-            if s.connect_ex((host, port)) == 0:
-                sys.exit(0)
-    except OSError:
-        continue
-sys.exit(1)
-PY
+  ss -tlnH | awk '{print $4}' | grep -qE "[:.]${port}$"
+}
+
+# Print "pid cmdline" for the process listening on *port* (if visible via ss -tlnp)
+describe_port_owner() {
+  local port="$1"
+  local line pid cmd
+  line=$(ss -tlnpH 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print; exit}')
+  if [[ -z "$line" ]]; then
+    echo "unknown"
+    return
+  fi
+  pid=$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | head -n 1)
+  if [[ -z "$pid" ]]; then
+    echo "unknown (insufficient permissions)"
+    return
+  fi
+  cmd=$(ps -o args= -p "$pid" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "unknown")
+  echo "pid=$pid cmd=$cmd"
+}
+
+# Extract PID listening on *port*, or empty string if unavailable
+get_port_pid() {
+  local port="$1"
+  local line
+  line=$(ss -tlnpH 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {print; exit}')
+  printf '%s' "$line" | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | head -n 1
 }
 
 wait_for_http() {
@@ -181,21 +250,13 @@ wait_for_http() {
     if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
       return 1
     fi
-    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+    if curl -sf --max-time 2 "$url" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
     elapsed=$(( elapsed + 1 ))
   done
   return 1
-}
-
-register_child() {
-  local name="$1"
-  local pid="$2"
-  CHILD_NAMES+=("$name")
-  CHILD_PIDS+=("$pid")
-  log "INFO" "Started $name (pid=$pid)"
 }
 
 check_deployment_ready() {
@@ -209,49 +270,6 @@ check_deployment_ready() {
   log "INFO" "Deployment ready: $deploy (readyReplicas=$ready)"
 }
 
-start_port_forward_service() {
-  local name="$1"
-  local svc="$2"
-  local check_port="$3"
-  local check_url="$4"
-  local log_file="$5"
-  shift 5
-  local mappings=("$@")
-
-  # Check whether any target local port is already bound before spawning kubectl
-  local all_free=1
-  local m lp
-  for m in "${mappings[@]}"; do
-    lp="${m%%:*}"
-    if port_is_listening "$lp"; then
-      all_free=0
-      break
-    fi
-  done
-
-  if (( all_free == 0 )); then
-    if curl -fsS --max-time 2 "$check_url" >/dev/null 2>&1; then
-      log "INFO" "$name already healthy at $check_url — reusing existing process (will not stop on exit)."
-      return 0
-    fi
-    fail "Port conflict for $name: local port already in use, but $check_url did not respond."
-  fi
-
-  printf '\n=== %s port-forward started at %s ===\n' "$name" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"
-  kubectl port-forward -n "$K8S_NAMESPACE" "svc/$svc" "${mappings[@]}" \
-    >> "$log_file" 2>&1 &
-  local pid=$!
-  register_child "$name port-forward" "$pid"
-
-  if ! wait_for_http "$name" "$check_url" 15 "$pid"; then
-    fail "$name failed readiness check at $check_url. Check $log_file"
-  fi
-  log "INFO" "$name ready at $check_url"
-}
-
-# --- Read shared CLI/GTK4 config (never log api_token!) ---
-[[ -f "$CONFIG_FILE" ]] || fail "Missing config at $CONFIG_FILE. Run: shadowcast login --server <URL> --token <TOKEN>"
-
 read_cfg_val() {
   local key="$1"
   local default_val="${2:-}"
@@ -264,7 +282,62 @@ print("" if val is None else str(val).strip())
 PY
 }
 
-SERVER_URL="$(read_cfg_val server_url "http://0.0.0.0:8000")"
+start_port_forward() {
+  local name="$1"
+  local svc="$2"
+  local check_url="$3"
+  local log_file="$4"
+  local pid_var="$5"
+  shift 5
+  local mappings=("$@")
+
+  local all_free=1 m lp
+  for m in "${mappings[@]}"; do
+    lp="${m%%:*}"
+    if port_is_listening "$lp"; then
+      all_free=0
+      break
+    fi
+  done
+
+  if (( all_free == 0 )); then
+    if curl -sf --max-time 2 "$check_url" >/dev/null 2>&1; then
+      log "INFO" "$name is already healthy at $check_url (reusing external process; will not stop on exit)."
+      return 0
+    fi
+    local conflict_info=""
+    for m in "${mappings[@]}"; do
+      lp="${m%%:*}"
+      if port_is_listening "$lp"; then
+        conflict_info+=" port $lp owned by $(describe_port_owner "$lp");"
+      fi
+    done
+    fail "Port conflict for $name:${conflict_info} $check_url is not healthy."
+  fi
+
+  log "INFO" "Starting $name port-forward (svc/$svc ${mappings[*]})..."
+  printf '\n=== %s port-forward started at %s ===\n' "$name" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$log_file"
+  kubectl port-forward -n "$K8S_NAMESPACE" "svc/$svc" "${mappings[@]}" \
+    >> "$log_file" 2>&1 &
+  local pid=$!
+  printf -v "$pid_var" '%s' "$pid"
+  register_owned "$name port-forward" "$pid" 0
+}
+
+is_verified_shadowcast_operator_pid() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 1
+  local args
+  args=$(ps -o args= -p "$pid" 2>/dev/null || echo "")
+  [[ -n "$args" ]] || return 1
+  # Explicit ShadowCast operator signatures only (never generic go-build match)
+  [[ "$args" == *"shadowcast-manager"* || "$args" == *"cmd/main.go"* || "$args" == *"shadowcast-controller"* ]]
+}
+
+# --- Read shared CLI/GTK4 config (never log api_token!) ---
+[[ -f "$CONFIG_FILE" ]] || fail "Missing config at $CONFIG_FILE. Run: shadowcast login --server <URL> --token <TOKEN>"
+
+SERVER_URL="$(read_cfg_val server_url "http://localhost:8000")"
 BACKEND_PORT="$(python3 - "$SERVER_URL" <<'PY'
 import sys
 from urllib.parse import urlparse
@@ -277,7 +350,13 @@ else:
     print(80)
 PY
 )"
-BACKEND_HEALTH_URL="http://0.0.0.0:${BACKEND_PORT}/healthz"
+BACKEND_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/healthz"
+BACKEND_METRICS_URL="http://127.0.0.1:${BACKEND_PORT}/metrics"
+OPERATOR_PROBE_URL="http://127.0.0.1:${OPERATOR_PROBE_PORT}/healthz"
+OPERATOR_METRICS_URL="http://127.0.0.1:${OPERATOR_METRICS_PORT}/metrics"
+PROM_READY_URL="http://127.0.0.1:${PROM_LOCAL_PORT}/-/ready"
+ENVOY_READY_URL="http://127.0.0.1:${ENVOY_ADMIN_LOCAL_PORT}/ready"
+GRAFANA_HEALTH_URL="http://127.0.0.1:${GRAFANA_LOCAL_PORT}/api/health"
 
 # --- Step 1: Verify Kubernetes API & required workloads ---
 log "INFO" "Checking Kubernetes cluster connectivity..."
@@ -289,63 +368,157 @@ check_deployment_ready "prometheus-server"
 check_deployment_ready "envoy-proxy"
 check_deployment_ready "grafana"
 
-# --- Step 2: Start required port-forwards (skip/reuse if already healthy) ---
-start_port_forward_service "Prometheus" "$PROM_SVC" "$PROM_LOCAL_PORT" \
-  "http://0.0.0.0:${PROM_LOCAL_PORT}/-/ready" "$LOG_PROM" \
-  "${PROM_LOCAL_PORT}:${PROM_REMOTE_PORT}"
-
-start_port_forward_service "Envoy" "$ENVOY_SVC" "$ENVOY_ADMIN_LOCAL_PORT" \
-  "http://0.0.0.0:${ENVOY_ADMIN_LOCAL_PORT}/ready" "$LOG_ENVOY" \
-  "${ENVOY_INGRESS_LOCAL_PORT}:${ENVOY_INGRESS_REMOTE_PORT}" \
-  "${ENVOY_ADMIN_LOCAL_PORT}:${ENVOY_ADMIN_REMOTE_PORT}"
-
-start_port_forward_service "Grafana" "$GRAFANA_SVC" "$GRAFANA_LOCAL_PORT" \
-  "http://0.0.0.0:${GRAFANA_LOCAL_PORT}/api/health" "$LOG_GRAFANA" \
-  "${GRAFANA_LOCAL_PORT}:${GRAFANA_REMOTE_PORT}"
-
-# --- Step 3: Start FastAPI backend (reuse only if already healthy) ---
+# --- Step 2: Check existing services & start FastAPI Control Plane ---
 if port_is_listening "$BACKEND_PORT"; then
-  if curl -fsS --max-time 2 "$BACKEND_HEALTH_URL" >/dev/null 2>&1; then
-    log "INFO" "FastAPI backend already healthy at $BACKEND_HEALTH_URL — reusing existing process (will not stop on exit)."
+  if curl -sf --max-time 2 "$BACKEND_METRICS_URL" 2>/dev/null | grep -q "shadowcast_session_state"; then
+    log "INFO" "FastAPI Control Plane already healthy on port $BACKEND_PORT (reusing external process; will not stop on exit)."
   else
-    fail "Port conflict on port $BACKEND_PORT: process is listening, but $BACKEND_HEALTH_URL did not respond."
+    fail "Port conflict on port $BACKEND_PORT ($(describe_port_owner "$BACKEND_PORT")): endpoint $BACKEND_METRICS_URL did not return ShadowCast metrics."
   fi
 else
-  # Read token directly into process env; never echo or write to logs.
   api_token="$(read_cfg_val api_token "")"
   if [[ -z "$api_token" ]]; then
     fail "Missing api_token in $CONFIG_FILE. Run: shadowcast login --server <URL> --token <TOKEN>"
   fi
 
-  printf '\n=== FastAPI backend started at %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_BACKEND"
-  env \
-    SHADOWCAST_API_TOKEN="$api_token" \
-    SHADOWCAST_NAMESPACE="$K8S_NAMESPACE" \
-    PROMETHEUS_URL="http://0.0.0.0:${PROM_LOCAL_PORT}" \
-    GRAFANA_URL="http://0.0.0.0:${GRAFANA_LOCAL_PORT}" \
-    "$BACKEND_UVICORN" app.main:app \
-      --app-dir "$PROJECT_DIR/backend" \
-      --host "$BACKEND_HOST" \
-      --port "$BACKEND_PORT" \
-      >> "$LOG_BACKEND" 2>&1 &
-  backend_pid=$!
+  log "INFO" "Starting FastAPI Control Plane..."
+  printf '\n=== FastAPI Control Plane started at %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_BACKEND"
+  (
+    cd "$PROJECT_DIR/backend"
+    exec env \
+      SHADOWCAST_API_TOKEN="$api_token" \
+      SHADOWCAST_NAMESPACE="$K8S_NAMESPACE" \
+      PROMETHEUS_URL="http://127.0.0.1:${PROM_LOCAL_PORT}" \
+      GRAFANA_URL="http://localhost:${GRAFANA_LOCAL_PORT}" \
+      "$BACKEND_UVICORN" app.main:app \
+        --host "$BACKEND_HOST" \
+        --port "$BACKEND_PORT"
+  ) >> "$LOG_BACKEND" 2>&1 &
+  BACKEND_PID=$!
   unset api_token
-  register_child "FastAPI backend" "$backend_pid"
+  register_owned "FastAPI Control Plane" "$BACKEND_PID" 0
+fi
 
-  if ! wait_for_http "FastAPI backend" "$BACKEND_HEALTH_URL" 20 "$backend_pid"; then
-    fail "FastAPI backend failed health check at $BACKEND_HEALTH_URL. Check $LOG_BACKEND"
+# --- Step 3: Check port 8081/8082 ownership & start Go Operator ---
+operator_reuse=0
+probe_busy=0
+metrics_busy=0
+port_is_listening "$OPERATOR_PROBE_PORT" && probe_busy=1
+port_is_listening "$OPERATOR_METRICS_PORT" && metrics_busy=1
+
+if (( probe_busy == 1 || metrics_busy == 1 )); then
+  # Reuse if BOTH health and ShadowCast controller metrics are healthy
+  if (( probe_busy == 1 && metrics_busy == 1 )) && \
+     curl -sf --max-time 2 "$OPERATOR_PROBE_URL" >/dev/null 2>&1 && \
+     curl -sf --max-time 2 "$OPERATOR_METRICS_URL" 2>/dev/null | grep -q "shadowcast_active_policies_total"; then
+    log "INFO" "Go Operator already healthy on ports $OPERATOR_PROBE_PORT/$OPERATOR_METRICS_PORT (reusing external process; will not stop on exit)."
+    operator_reuse=1
+  else
+    # Inspect owners safely — never kill unrelated processes
+    for chk_port in "$OPERATOR_PROBE_PORT" "$OPERATOR_METRICS_PORT"; do
+      if port_is_listening "$chk_port"; then
+        owner_pid="$(get_port_pid "$chk_port")"
+        owner_desc="$(describe_port_owner "$chk_port")"
+        if is_verified_shadowcast_operator_pid "$owner_pid"; then
+          log "WARN" "Stopping stale ShadowCast operator on port $chk_port ($owner_desc)"
+          kill -TERM "$owner_pid" 2>/dev/null || true
+          waited=0
+          while kill -0 "$owner_pid" 2>/dev/null && (( waited < 30 )); do
+            sleep 0.1
+            waited=$(( waited + 1 ))
+          done
+          if kill -0 "$owner_pid" 2>/dev/null; then
+            kill -KILL "$owner_pid" 2>/dev/null || true
+            sleep 0.2
+          fi
+        else
+          fail "Port conflict on port $chk_port owned by unrelated process ($owner_desc). Stop it or choose a different port before launching ShadowCast Cockpit."
+        fi
+      fi
+    done
+    # Re-verify ports are now free
+    if port_is_listening "$OPERATOR_PROBE_PORT" || port_is_listening "$OPERATOR_METRICS_PORT"; then
+      fail "Operator ports $OPERATOR_PROBE_PORT/$OPERATOR_METRICS_PORT are still occupied after stale-process check."
+    fi
   fi
-  log "INFO" "FastAPI backend ready at $BACKEND_HEALTH_URL"
 fi
 
-# Verify backend health payload before presenting UI
-if ! curl -fsS --max-time 3 "$BACKEND_HEALTH_URL" >/dev/null 2>&1; then
-  fail "Backend health verification failed at $BACKEND_HEALTH_URL"
+if (( operator_reuse == 0 )); then
+  log "INFO" "Starting Go Operator..."
+  printf '\n=== Go Operator started at %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_OPERATOR"
+  if command -v setsid >/dev/null 2>&1; then
+    (
+      cd "$PROJECT_DIR"
+      exec setsid go run ./cmd/main.go \
+        --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
+        --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
+        --metrics-secure=false
+    ) >> "$LOG_OPERATOR" 2>&1 &
+    OPERATOR_PID=$!
+    register_owned "Go Operator" "$OPERATOR_PID" 1
+  else
+    (
+      cd "$PROJECT_DIR"
+      exec go run ./cmd/main.go \
+        --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
+        --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
+        --metrics-secure=false
+    ) >> "$LOG_OPERATOR" 2>&1 &
+    OPERATOR_PID=$!
+    register_owned "Go Operator" "$OPERATOR_PID" 0
+  fi
 fi
 
-# --- Step 4: Launch GTK4 Cockpit in foreground (trap runs on window close) ---
-log "INFO" "Launching ShadowCast Cockpit GTK4 UI..."
+# --- Step 4: Start missing Kubernetes port-forwards ---
+start_port_forward "Prometheus" "$PROM_SVC" "$PROM_READY_URL" "$LOG_PROM" PROM_PF_PID \
+  "${PROM_LOCAL_PORT}:${PROM_REMOTE_PORT}"
+
+start_port_forward "Envoy" "$ENVOY_SVC" "$ENVOY_READY_URL" "$LOG_ENVOY" ENVOY_PF_PID \
+  "${ENVOY_INGRESS_LOCAL_PORT}:${ENVOY_INGRESS_REMOTE_PORT}" \
+  "${ENVOY_ADMIN_LOCAL_PORT}:${ENVOY_ADMIN_REMOTE_PORT}"
+
+start_port_forward "Grafana" "$GRAFANA_SVC" "$GRAFANA_HEALTH_URL" "$LOG_GRAFANA" GRAFANA_PF_PID \
+  "${GRAFANA_LOCAL_PORT}:${GRAFANA_REMOTE_PORT}"
+
+# --- Step 5: Verify all required services are healthy before launching GTK ---
+log "INFO" "Waiting for FastAPI health ($BACKEND_METRICS_URL)..."
+if ! wait_for_http "FastAPI" "$BACKEND_METRICS_URL" "$HEALTH_TIMEOUT_SEC" "${BACKEND_PID:-}"; then
+  fail "FastAPI Control Plane failed health check at $BACKEND_METRICS_URL. Check $LOG_BACKEND"
+fi
+if ! curl -sf --max-time 3 "$BACKEND_HEALTH_URL" >/dev/null 2>&1; then
+  fail "FastAPI /healthz failed at $BACKEND_HEALTH_URL. Check $LOG_BACKEND"
+fi
+log "INFO" "FastAPI is healthy."
+
+log "INFO" "Waiting for Go Operator metrics ($OPERATOR_METRICS_URL)..."
+if ! wait_for_http "Go Operator" "$OPERATOR_METRICS_URL" "$HEALTH_TIMEOUT_SEC" "${OPERATOR_PID:-}"; then
+  fail "Go Operator failed metrics check at $OPERATOR_METRICS_URL. Check $LOG_OPERATOR"
+fi
+log "INFO" "Operator metrics available on port $OPERATOR_METRICS_PORT."
+
+log "INFO" "Checking Prometheus ($PROM_READY_URL)..."
+if ! wait_for_http "Prometheus" "$PROM_READY_URL" "$HEALTH_TIMEOUT_SEC" "${PROM_PF_PID:-}"; then
+  fail "Prometheus failed readiness check at $PROM_READY_URL. Check $LOG_PROM"
+fi
+log "INFO" "Prometheus is ready."
+
+log "INFO" "Checking Envoy ($ENVOY_READY_URL)..."
+if ! wait_for_http "Envoy" "$ENVOY_READY_URL" "$HEALTH_TIMEOUT_SEC" "${ENVOY_PF_PID:-}"; then
+  fail "Envoy failed readiness check at $ENVOY_READY_URL. Check $LOG_ENVOY"
+fi
+log "INFO" "Envoy is ready."
+
+log "INFO" "Checking Grafana ($GRAFANA_HEALTH_URL)..."
+if ! wait_for_http "Grafana" "$GRAFANA_HEALTH_URL" "$HEALTH_TIMEOUT_SEC" "${GRAFANA_PF_PID:-}"; then
+  fail "Grafana failed health check at $GRAFANA_HEALTH_URL. Check $LOG_GRAFANA"
+fi
+log "INFO" "Grafana is healthy."
+
+log "INFO" "All required services are ready."
+log "INFO" "Launching ShadowCast Cockpit..."
+
+# --- Step 6: Launch GTK4 Cockpit in foreground (trap runs on window close) ---
 "$GTK_BIN"
 ui_exit=$?
-log "INFO" "ShadowCast Cockpit GTK4 UI exited (code=$ui_exit)"
+log "INFO" "ShadowCast Cockpit closed (exit=$ui_exit)."
 exit "$ui_exit"
