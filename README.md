@@ -10,7 +10,7 @@
 [![GTK4](https://img.shields.io/badge/Desktop-GTK4%20%2B%20Libadwaita-4A86CF?logo=gnome&logoColor=white)](desktop-gtk/README.md)
 [![CI](https://img.shields.io/badge/GitHub%20Actions-Lint%20%7C%20Tests%20%7C%20E2E-2088FF?logo=githubactions&logoColor=white)](.github/workflows/)
 
-ShadowCast lets engineering teams validate candidate microservice versions against live production traffic **without affecting real-user responses**. Incoming requests are synchronously served by the primary service while an asynchronous copy is mirrored through **Envoy Proxy** and compared via **Diferencia**, monitored in **Prometheus** and **Grafana**, controlled by a **Go Kubernetes Operator** (`ShadowPolicy` CRD) and **FastAPI control plane**, and operated from either the **ShadowCast CLI** or the native **GTK4 + Libadwaita desktop cockpit**.
+ShadowCast is an open-source Kubernetes traffic-shadowing and differential observability platform that validates candidate microservice releases against real traffic **without affecting end-user responses**. Unlike ordinary monitoring tools that only detect failures after live users hit them, ShadowCast isolates candidate services from the response path: **Envoy Proxy** serves 100% of responses from the primary workload while asynchronously mirroring requests for comparison via **Diferencia**. A **FastAPI control plane** and **Go Kubernetes operator** (`ShadowPolicy` CRD) coordinate mirroring policies and safety guardrails, while **Prometheus** (with automatic HTTP service discovery) and **Grafana** provide live telemetry accessible from the **CLI** and native **GTK4 + Libadwaita desktop cockpit**.
 
 > **Status note:** This README documents the **actual implemented code** in this repository. Broader product ideas described in [PRD.md](PRD.md) (such as SurrealDB `LIVE SELECT` or GitOps canary promotion) are planned/aspirational and explicitly separated under [Future Improvements](#22-future-improvements).
 
@@ -188,11 +188,20 @@ flowchart TB
 3. The **Go Operator** watches `ShadowPolicy`, builds an Envoy xDS v3 snapshot (`internal/xds/snapshot.go`, `internal/xds/builder.go`) with `RequestMirrorPolicies` (`Numerator: mirrorPercentage`, `Denominator: HUNDRED`), and pushes it over gRPC (`:18000`) to node ID `shadowcast-envoy`.
 4. **Envoy Proxy** forwards 100% of live traffic synchronously to the primary cluster (`order-service`) and returns only its response to the caller.
    - In the Helm chart's static bootstrap ([envoy-config.yaml](charts/shadowcast/templates/envoy-config.yaml)), Envoy mirrors traffic to `diferencia-service` and strips `authorization` and `cookie` headers via `request_headers_to_remove`.
-5. **Diferencia** compares responses from `order-service` and `shadow-service`, incrementing `diferencia_requests_total` and `diferencia_mismatches_total`.
+5. **Diferencia** compares responses from `order-service` and `shadow-service`, incrementing `diferencia_requests_total` and `diferencia_mismatches_total`. *(Note: the inline Flask prototype in [diferencia-deployment.yaml](charts/shadowcast/templates/diferencia-deployment.yaml) accepts `GET`/`POST`/`PUT`/`DELETE` routes but currently sends `requests.get(...)` to both upstreams.)*
 6. **Prometheus** scrapes Envoy (`:9901/stats/prometheus`), Diferencia (`:8060/metrics`), FastAPI (`:8000/metrics`), and the Go operator (`:8082/metrics`).
 7. The **5-second watchdog** queries Prometheus for Shadow `5xx` rate; if it exceeds `circuit_breaker_threshold` (default `0.20`), it patches `mirrorPercentage` to `0`, sets status to `CIRCUIT_BREAKER_TRIPPED`, and stops exposing active-session HTTP SD targets.
 
 > **Important architectural nuance:** `charts/shadowcast/templates/envoy-config.yaml` currently uses static Envoy clusters (`order-service` and `diferencia-service`), while the Go operator pushes dynamic xDS snapshots on port `18000` (listener port `10000`) for Envoy instances configured to consume ADS/xDS (`config/envoy/`). Verify which Envoy config mode you deploy when testing dynamic policy changes end-to-end.
+
+### HTTP & gRPC Support Status
+
+| Protocol | Data-Plane Traffic Mirroring | Evidence in Repository |
+| :--- | :--- | :--- |
+| **HTTP / HTTP/1.1** | **Implemented** | `envoy.filters.network.http_connection_manager` (`AUTO` codec) with `RequestMirrorPolicies` in both `internal/xds/builder.go` and `charts/shadowcast/templates/envoy-config.yaml`; HTTP header matching; FastAPI `HttpUrl` validation; Flask/Requests HTTP comparison in Diferencia. |
+| **gRPC / HTTP/2 (workloads)** | **Not implemented** | No `.proto` files for application workloads, no `application/grpc` routes/matchers, no `http2_protocol_options` on upstream application clusters in `internal/xds/builder.go` or `envoy-config.yaml`, no gRPC support in Diferencia, and no gRPC mirroring tests. |
+
+> **Clarification on gRPC references in code:** `google.golang.org/grpc`, `grpc_services`, and `http2_protocol_options` appear **only** on the **control-plane** xDS connection between Envoy ([config/envoy/envoy-bootstrap.yaml](config/envoy/envoy-bootstrap.yaml)) and the Go operator ([internal/xds/server.go](internal/xds/server.go), port `18000`). `google.golang.org/protobuf` is used solely to marshal Envoy xDS resources. Until data-plane gRPC mirroring is implemented, avoid advertising gRPC traffic shadowing in the GitHub repository description.
 
 ---
 
@@ -228,7 +237,7 @@ spec:
 | `spec.ignoredFields` | `[]string` | Optional response fields to ignore during diffing |
 | `spec.headers` | `[]HeaderMatch` | Optional header matchers (`name`, `value`, `exact`) |
 | `status.active` | `bool` | Set `true` after successful snapshot reconciliation |
-| `status.totalRequestsMirrored` | `int64` | Reserved status counter |
+| `status.totalRequestsMirrored` | `int64` | Defined in CRD schema (`omitempty`), not yet populated by the controller |
 | `status.conditions` | `[]metav1.Condition` | Standard Kubernetes condition list |
 
 ---
@@ -374,6 +383,7 @@ ShadowCast/
 │   ├── app/                     # config.py, k8s_bridge.py, main.py, security.py, telemetry.py
 │   ├── Dockerfile
 │   └── requirements.txt
+├── certs/                       # Sample TLS artifacts (do not reuse in production)
 ├── charts/shadowcast/           # Helm chart (CRDs, Envoy, Diferencia, Prometheus, Grafana dashboard)
 │   ├── dashboards/grafana-dashboard.json
 │   ├── templates/
@@ -400,6 +410,7 @@ ShadowCast/
 ├── .github/workflows/           # CI: lint.yml, test.yml, test-e2e.yml
 ├── .golangci.yml                # golangci-lint v2 configuration
 ├── Dockerfile                   # Go controller container image build
+├── GIT_GUIDE.md                 # Project-specific Git & GitHub workflow guide
 ├── Makefile                     # Kubebuilder build/test/lint/deploy targets
 ├── PRD.md                       # Product Requirements Document (includes future roadmap)
 └── shadowcast-alerts.yaml       # PrometheusRule alerts
@@ -619,7 +630,7 @@ bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
    bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
    ```
    *(CI also runs `make lint-config && make lint` with the custom `logcheck` plugin and `make test-e2e` on Kind.)*
-4. Use conventional commit messages (e.g., `feat:`, `fix:`, `docs:`).
+4. Use conventional commit messages (e.g., `feat:`, `fix:`, `docs:`). See [GIT_GUIDE.md](GIT_GUIDE.md) for the full ShadowCast branching, PR, conflict-resolution, and undo guide.
 
 ---
 
@@ -627,7 +638,7 @@ bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
 
 - **Author / Maintainer:** [Neha874-ctrl](https://github.com/Neha874-ctrl)
 - **Repository:** [github.com/Neha874-ctrl/ShadowCast](https://github.com/Neha874-ctrl/ShadowCast)
-- **License:** Source file headers (Go) reference **Apache License 2.0**. *(Note: No standalone `LICENSE` file is currently present in the repository root — add one before distributing binaries or publishing releases.)*
+- **License:** **No standalone `LICENSE` file exists in the repository root yet.** Go source file headers generated by Kubebuilder declare `Copyright 2026.` and `Apache License, Version 2.0` (`hack/boilerplate.go.txt`). Add an official root-level `LICENSE` file specifying the exact copyright holder before distributing releases or inviting external contributions under Apache 2.0.
 
 ---
 
