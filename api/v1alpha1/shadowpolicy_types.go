@@ -23,14 +23,34 @@ import (
 
 // ShadowPolicySpec defines the desired state of ShadowPolicy
 type ShadowPolicySpec struct {
-	SourceService    string        `json:"sourceService"`
-	TargetService    string        `json:"targetService"`
-	MirrorPercentage int32         `json:"mirrorPercentage"`
-	IgnoredFields    []string      `json:"ignoredFields,omitempty"`
-	Headers          []HeaderMatch `json:"headers,omitempty"`
+	// SourceService is the Kubernetes Service name receiving primary traffic.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	SourceService string `json:"sourceService"`
+
+	// TargetService is the Kubernetes Service name receiving mirrored shadow traffic.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	TargetService string `json:"targetService"`
+
+	// MirrorPercentage is the percentage (0-100) of matching requests mirrored to TargetService.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	MirrorPercentage int32 `json:"mirrorPercentage"`
+
+	// IgnoredFields lists JSON field names ignored during differential response comparison.
+	IgnoredFields []string `json:"ignoredFields,omitempty"`
+
+	// Headers optionally restricts mirroring to requests matching all specified headers.
+	Headers []HeaderMatch `json:"headers,omitempty"`
 }
 
 type HeaderMatch struct {
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
 	Name  string `json:"name"`
 	Value string `json:"value,omitempty"`
 	Exact string `json:"exact,omitempty"`

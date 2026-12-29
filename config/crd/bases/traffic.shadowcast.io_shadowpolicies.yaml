@@ -40,11 +40,14 @@ spec:
             description: ShadowPolicySpec defines the desired state of ShadowPolicy
             properties:
               headers:
+                description: Headers optionally restricts mirroring to requests matching
+                  all specified headers.
                 items:
                   properties:
                     exact:
                       type: string
                     name:
+                      minLength: 1
                       type: string
                     value:
                       type: string
@@ -53,15 +56,29 @@ spec:
                   type: object
                 type: array
               ignoredFields:
+                description: IgnoredFields lists JSON field names ignored during differential
+                  response comparison.
                 items:
                   type: string
                 type: array
               mirrorPercentage:
+                description: MirrorPercentage is the percentage (0-100) of matching
+                  requests mirrored to TargetService.
                 format: int32
+                maximum: 100
+                minimum: 0
                 type: integer
               sourceService:
+                description: SourceService is the Kubernetes Service name receiving
+                  primary traffic.
+                maxLength: 253
+                minLength: 1
                 type: string
               targetService:
+                description: TargetService is the Kubernetes Service name receiving
+                  mirrored shadow traffic.
+                maxLength: 253
+                minLength: 1
                 type: string
             required:
             - mirrorPercentage

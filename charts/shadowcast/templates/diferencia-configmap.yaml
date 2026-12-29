@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: diferencia-app-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: diferencia
+data:
+  app.py: |
+{{ .Files.Get "files/diferencia_app.py" | indent 4 }}

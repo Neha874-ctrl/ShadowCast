@@ -26,8 +26,11 @@ go.work
 *.swo
 *~
 
-# Kubeconfig might contain secrets
+# Kubeconfig and local TLS private keys might contain secrets
 *.kubeconfig
+certs/*.key
+certs/*.srl
+certs/*.csr
 apiserver
 shadowcast-api-server
 shadowcast-controller

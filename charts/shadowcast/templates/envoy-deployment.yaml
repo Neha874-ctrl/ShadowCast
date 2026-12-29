@@ -2,11 +2,12 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: envoy-proxy
-  namespace: default
+  namespace: {{ .Release.Namespace }}
   labels:
     app: envoy
+    shadowcast.io/envoy-mode: {{ default "xds" .Values.envoy.mode | quote }}
 spec:
-  replicas: 2
+  replicas: {{ default 1 .Values.envoy.replicas }}
   selector:
     matchLabels:
       app: envoy
@@ -15,24 +16,32 @@ spec:
       labels:
         app: envoy
       annotations:
+        checksum/envoy-config: {{ include (print $.Template.BasePath "/envoy-config.yaml") . | sha256sum }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: "9901"
+        prometheus.io/port: {{ default 9901 .Values.envoy.adminPort | quote }}
         prometheus.io/path: "/stats/prometheus"
     spec:
       containers:
       - name: envoy
-        image: envoyproxy/envoy:v1.28.0
+        image: {{ default "envoyproxy/envoy:v1.28.0" .Values.envoy.image }}
         args:
         - "-c"
         - "/etc/envoy/envoy.yaml"
         ports:
         - name: http-ingress
-          containerPort: 10001
+          containerPort: {{ default 10001 .Values.envoy.ingressPort }}
         - name: admin-metrics
-          containerPort: 9901
+          containerPort: {{ default 9901 .Values.envoy.adminPort }}
         volumeMounts:
         - name: envoy-config-val
           mountPath: /etc/envoy
+          readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+          capabilities:
+            drop:
+            - ALL
         resources:
           requests:
             cpu: 100m
@@ -43,13 +52,13 @@ spec:
         readinessProbe:
           httpGet:
             path: /ready
-            port: 9901
+            port: {{ default 9901 .Values.envoy.adminPort }}
           initialDelaySeconds: 3
           periodSeconds: 5
         livenessProbe:
           httpGet:
             path: /stats/prometheus
-            port: 9901
+            port: {{ default 9901 .Values.envoy.adminPort }}
           initialDelaySeconds: 10
           periodSeconds: 10
       volumes:

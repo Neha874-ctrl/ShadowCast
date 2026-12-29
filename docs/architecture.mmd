@@ -1,51 +1,45 @@
-flowchart TB
-    subgraph Clients["Operator & Developer Interfaces"]
-        CLI["ShadowCast CLI<br/>(cli/ — Typer + Rich)"]
-        GTK["ShadowCast Cockpit<br/>(desktop-gtk/ — GTK4 + Libadwaita)"]
-        CFG["Shared Config<br/>~/.config/shadowcast/config.toml<br/>(Bearer Token + Server URL)"]
-        CLI -.-> CFG
-        GTK -.-> CFG
+flowchart LR
+    subgraph Clients["Clients"]
+        CLI["shadowcast CLI"]
+        GTK["ShadowCast Cockpit (GTK4 + Libadwaita)"]
     end
 
-    subgraph ControlPlane["Control Plane (FastAPI — Port 8000)"]
-        API["FastAPI Backend<br/>(backend/app/main.py)<br/>SSRF Firewall • Session Store • /metrics"]
-        WD["5s Circuit Breaker Watchdog<br/>(APScheduler + PromQL)"]
-        SD["HTTP Service Discovery<br/>GET /api/v1/prometheus/targets"]
-        API --- WD
-        API --- SD
+    subgraph CP["Control Plane"]
+        API["FastAPI Backend (:8000)\nAuth (constant-time + rotation)\nSSRF Guard + Audit JSON Log\nCircuit-Breaker Watchdog (5s)"]
+        K8S["Kubernetes API\nShadowPolicy CRD\n(traffic.shadowcast.io/v1alpha1)"]
+        OP["Go Operator (cmd/main.go)\nMulti-Policy Reconciler\n/config_dump Verifier\nMetrics (:8082 / :8443)"]
+        XDS["xDS v3 gRPC Server (:18000)\nADS / CDS / RDS / LDS\nConnectionTracker"]
     end
 
-    subgraph Kubernetes["Kubernetes Cluster & Data Plane"]
-        OP["Go Kubernetes Operator<br/>(Controller-Runtime + Envoy xDS :18000)"]
-        CRD["ShadowPolicy CRD<br/>traffic.shadowcast.io/v1alpha1"]
-        ENVOY["Envoy Proxy Data Plane<br/>Ingress :10001 • Admin/Metrics :9901"]
-        PRI["Primary Service<br/>order-service :8080<br/>(100% Live User Response)"]
-        SHAD["Shadow Service<br/>shadow-service :8080<br/>(Async Mirror • Zero User Impact)"]
-        DIFF["Diferencia Comparator<br/>Proxy :8080 • Metrics :8060"]
-        CRD --> OP
-        OP -->|xDS Snapshot| ENVOY
-        ENVOY -->|100% Sync| PRI
-        ENVOY -.->|1%–100% Async Mirror| SHAD
-        ENVOY -.->|Async Diff| DIFF
-        DIFF -.-> PRI
-        DIFF -.-> SHAD
+    subgraph DP["Data Plane (Kubernetes Cluster)"]
+        ENVOY["Envoy Proxy\nIngress (:10001) | Admin (:9901)\nDefault mode: dynamic xDS"]
+        PRI["Primary Service (:8080)"]
+        DIF["Diferencia Engine\nProxy (:8080) | Metrics (:8060)\nAll HTTP methods + allowlist\nDeep JSON diff + classifications"]
+        SHD["Shadow Service (:8080)"]
     end
 
-    subgraph Observability["Observability Plane"]
-        PROM["Prometheus :9090<br/>http_sd_configs (5s refresh)"]
-        GRAF["Grafana :3000<br/>Auto-Provisioned Dashboard<br/>uid: shadowcast-live"]
-        PROM --> GRAF
+    subgraph OBS["Observability Plane"]
+        PROM["Prometheus (:9090)\nHTTP SD (5s refresh)"]
+        GRAF["Grafana (:3000)\nshadowcast-live Dashboard"]
     end
 
-    CLI -->|HTTPS + Bearer Token| API
-    GTK -->|HTTPS + Bearer Token| API
-    API -->|Upsert / Patch / Zero %| CRD
-    SD -.->|Discovers Envoy :9901 & Diferencia :8060| PROM
-    API -->|/metrics gauges| PROM
-    ENVOY -->|/stats/prometheus| PROM
-    DIFF -->|/metrics| PROM
-    PROM -->|PromQL| WD
-    WD -.->|If Shadow 5xx > 20%: mirrorPercentage = 0| CRD
-    API -->|Deep Link with var-session_id| GRAF
-    CLI -->|shadowcast grafana| GRAF
-    GTK -->|Open Grafana Button| GRAF
+    CLI -->|Bearer Token| API
+    GTK -->|Bearer Token| API
+    API -->|Create/Patch/Delete ShadowPolicy| K8S
+    K8S -->|Watch| OP
+    OP -->|Multi-policy Snapshot| XDS
+    XDS -->|ADS gRPC v3| ENVOY
+    OP -.->|Optional /config_dump verify| ENVOY
+    ENVOY -->|100% Primary| PRI
+    ENVOY -->|Mirror 0-100% (auth stripped)| SHD
+    ENVOY -.->|Optional static/diff path| DIF
+    DIF -->|Filtered method/headers| PRI
+    DIF -->|X-Shadow-Mode: true| SHD
+    PROM -->|GET /api/v1/prometheus/targets| API
+    PROM -->|Scrape /metrics| API
+    PROM -->|Scrape /metrics| OP
+    PROM -->|Scrape /stats/prometheus| ENVOY
+    PROM -->|Scrape /metrics| DIF
+    PROM -->|PromQL| API
+    GRAF -->|PromQL| PROM
+    GTK -->|Deep-link URL| GRAF

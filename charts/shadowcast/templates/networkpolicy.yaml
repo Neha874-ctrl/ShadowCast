@@ -1,0 +1,54 @@
+{{- if .Values.security.enableNetworkPolicies }}
+# Restrict Envoy admin interface (port 9901) so it is never broadly exposed inside the cluster.
+# Only Prometheus scraping pods may query /stats/prometheus and /ready over the cluster network.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: envoy-admin-restrict
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: envoy
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: {{ default 10001 .Values.envoy.ingressPort }}
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - port: {{ default 9901 .Values.envoy.adminPort }}
+          protocol: TCP
+---
+# Restrict Diferencia proxy port to Envoy and metrics port to Prometheus.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: diferencia-restrict
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: diferencia
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: envoy
+      ports:
+        - port: {{ default 8080 .Values.diferencia.proxyPort }}
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - port: {{ default 8060 .Values.diferencia.metricsPort }}
+          protocol: TCP
+{{- end }}

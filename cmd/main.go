@@ -62,12 +62,17 @@ func main() {
 	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
+	var xdsPort int
+	var envoyAdminURL string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.IntVar(&xdsPort, "xds-port", 18000, "The port the Envoy xDS v3 gRPC server binds to.")
+	flag.StringVar(&envoyAdminURL, "envoy-admin-url", os.Getenv("ENVOY_ADMIN_URL"),
+		"Optional Envoy admin URL (e.g. http://127.0.0.1:9901) used to verify /config_dump sync.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -157,13 +162,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize Envoy xDS Snapshot Cache
+	// Initialize Envoy xDS Snapshot Cache and stream connection tracker
 	snapshotCache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
+	xdsTracker := xds.NewConnectionTracker()
 	// Set up ShadowPolicy Reconciler with SnapshotCache
 	if err := (&controller.ShadowPolicyReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
 		SnapshotCache: snapshotCache,
+		EnvoyAdminURL: envoyAdminURL,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shadowpolicy")
 		os.Exit(1)
@@ -183,7 +190,7 @@ func main() {
 
 	// Run xDS gRPC Server in background
 	go func() {
-		if err := xds.RunServer(ctx, snapshotCache, 18000); err != nil {
+		if err := xds.RunServerWithCallbacks(ctx, snapshotCache, xdsPort, xdsTracker); err != nil {
 			setupLog.Error(err, "Failed to run xDS gRPC server")
 			os.Exit(1)
 		}

@@ -188,7 +188,7 @@ flowchart TB
 3. The **Go Operator** watches `ShadowPolicy`, builds an Envoy xDS v3 snapshot (`internal/xds/snapshot.go`, `internal/xds/builder.go`) with `RequestMirrorPolicies` (`Numerator: mirrorPercentage`, `Denominator: HUNDRED`), and pushes it over gRPC (`:18000`) to node ID `shadowcast-envoy`.
 4. **Envoy Proxy** forwards 100% of live traffic synchronously to the primary cluster (`order-service`) and returns only its response to the caller.
    - In the Helm chart's static bootstrap ([envoy-config.yaml](charts/shadowcast/templates/envoy-config.yaml)), Envoy mirrors traffic to `diferencia-service` and strips `authorization` and `cookie` headers via `request_headers_to_remove`.
-5. **Diferencia** compares responses from `order-service` and `shadow-service`, incrementing `diferencia_requests_total` and `diferencia_mismatches_total`. *(Note: the inline Flask prototype in [diferencia-deployment.yaml](charts/shadowcast/templates/diferencia-deployment.yaml) accepts `GET`/`POST`/`PUT`/`DELETE` routes but currently sends `requests.get(...)` to both upstreams.)*
+5. **Diferencia** ([diferencia/app.py](diferencia/app.py)) forwards requests with their original HTTP method (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`), query parameters, body, and an explicit non-sensitive header allowlist (stripping `Authorization`, `Cookie`, and hop-by-hop headers), performs deep JSON comparison honoring `ignoredFields`, classifies diffs (`IDENTICAL`, `STATUS_MISMATCH`, `MISSING_FIELD`, `EXTRA_FIELD`, `BODY_MISMATCH`, `HEADER_MISMATCH`, `LATENCY_REGRESSION`, `REQUEST_FAILURE`), and exposes `diferencia_requests_total`, `diferencia_mismatches_total`, `diferencia_classifications_total`, `diferencia_skipped_total`, and `diferencia_upstream_latency_ms`.
 6. **Prometheus** scrapes Envoy (`:9901/stats/prometheus`), Diferencia (`:8060/metrics`), FastAPI (`:8000/metrics`), and the Go operator (`:8082/metrics`).
 7. The **5-second watchdog** queries Prometheus for Shadow `5xx` rate; if it exceeds `circuit_breaker_threshold` (default `0.20`), it patches `mirrorPercentage` to `0`, sets status to `CIRCUIT_BREAKER_TRIPPED`, and stops exposing active-session HTTP SD targets.
 
@@ -275,7 +275,7 @@ Used by `ui/`: `GET /api/v1/health`, `GET /api/v1/services`, `GET /api/v1/polici
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `SHADOWCAST_API_TOKEN` | `sc-dev-token-change-in-prod` | Bearer token required by CLI and GTK4 (**override in production**) |
+| `SHADOWCAST_API_TOKEN` | *(required in prod)* | Bearer token required by CLI and GTK4; production startup fails closed when missing, weak (<16 chars), or set to the legacy placeholder. See [docs/SECURITY.md](docs/SECURITY.md). |
 | `SHADOWCAST_DATA_DIR` | `backend/data` | Directory storing `sessions.json` |
 | `SHADOWCAST_NAMESPACE` | `default` | Target Kubernetes namespace for `ShadowPolicy` & service discovery |
 | `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus base URL for PromQL queries |
@@ -605,7 +605,7 @@ bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
 
 ## 19. Security Considerations
 
-- **Always override the default API token:** `backend/app/config.py` falls back to `sc-dev-token-change-in-prod`. Set a strong `SHADOWCAST_API_TOKEN` in any shared or production environment.
+- **Fail-closed production auth & rotation:** `backend/app/config.py` refuses to start in production mode without a strong `SHADOWCAST_API_TOKEN` (16+ chars, non-placeholder) and supports zero-downtime rotation via `SHADOWCAST_API_TOKEN_NEXT` or `SHADOWCAST_API_TOKENS`. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/TESTING.md](docs/TESTING.md).
 - **SSRF protection (`backend/app/security.py`):** Blocks `kubernetes.default*`, `localhost`, `metadata.google.internal`, loopback, link-local, and `169.254.169.254`, and validates `.svc.cluster.local`/`.svc` targets against the live cluster service list.
 - **Known hardening items for production (verify before external exposure):**
   - `backend/app/main.py` currently sets `CORSMiddleware` with `allow_origins=["*"]`.

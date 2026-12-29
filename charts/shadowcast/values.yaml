@@ -13,12 +13,43 @@ resources:
     cpu: 100m
     memory: 128Mi
 
+# Authoritative Envoy configuration model:
+#   "xds"    (default) - Operator xDS server owns all dynamic listeners, routes, and clusters.
+#                        Envoy receives only a minimal static bootstrap pointing to xds_cluster.
+#   "static" (legacy)  - Static ConfigMap defines fixed order-service/diferencia-service clusters.
+envoy:
+  mode: "xds"
+  replicas: 1
+  image: "envoyproxy/envoy:v1.28.0"
+  nodeId: "shadowcast-envoy"
+  cluster: "shadowcast-cluster"
+  ingressPort: 10001
+  adminPort: 9901
+  xdsAddress: "172.18.0.1"
+  xdsPort: 18000
+  # Bind Envoy admin interface strictly to ClusterIP/localhost via NetworkPolicy (see security values).
+  adminBindAddress: "0.0.0.0"
+
 # Control-plane backend endpoints for Prometheus HTTP SD and session state metrics.
 # Override these for external/EC2 FastAPI deployments (never embed API tokens in URLs).
 backend:
   httpSdUrl: "http://172.18.0.1:8000/api/v1/prometheus/targets"
   metricsTarget: "172.18.0.1:8000"
   refreshInterval: "5s"
+  # Set existingSecret to a Kubernetes Secret name containing SHADOWCAST_API_TOKEN.
+  existingSecret: ""
+  secretKey: "api-token"
+
+diferencia:
+  replicas: 1
+  image: "python:3.12-slim"
+  primaryUrl: "http://order-service.default.svc.cluster.local:8080"
+  candidateUrl: "http://shadow-service.default.svc.cluster.local:8080"
+  ignoredFields: "timestamp,traceId,requestId"
+  excludedWriteMethods: ""
+  latencyRegressionThresholdMs: 250
+  metricsPort: 8060
+  proxyPort: 8080
 
 prometheus:
   scrapeInterval: "5s"
@@ -28,3 +59,7 @@ prometheus:
 grafana:
   dashboardUid: "shadowcast-live"
   enabled: true
+
+security:
+  enableNetworkPolicies: true
+  allowEnvoyAdminFromPrometheusOnly: true

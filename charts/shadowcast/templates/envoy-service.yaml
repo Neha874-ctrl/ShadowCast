@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: envoy-service
-  namespace: default
+  namespace: {{ .Release.Namespace }}
   labels:
     app: envoy
 spec:
@@ -10,9 +10,9 @@ spec:
   selector:
     app: envoy
   ports:
-    - port: 10001
-      targetPort: 10001
+    - port: {{ default 10001 .Values.envoy.ingressPort }}
+      targetPort: {{ default 10001 .Values.envoy.ingressPort }}
       name: http-ingress
-    - port: 9901
-      targetPort: 9901
+    - port: {{ default 9901 .Values.envoy.adminPort }}
+      targetPort: {{ default 9901 .Values.envoy.adminPort }}
       name: admin-metrics
