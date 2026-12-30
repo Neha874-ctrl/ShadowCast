@@ -42,6 +42,10 @@ type ShadowPolicyReconciler struct {
 	// EnvoyAdminURL optionally points to Envoy's admin endpoint (e.g. http://127.0.0.1:9901)
 	// so reconciliation verifies runtime /config_dump application before marking EnvoySynced=True.
 	EnvoyAdminURL string
+	// MetricsFetcher optionally queries Prometheus or Envoy /stats to populate status.totalRequestsMirrored.
+	MetricsFetcher shadowmetrics.MirrorStatsFetcher
+	// MirrorTracker tracks monotonic per-policy mirrored counts across Envoy counter resets.
+	MirrorTracker *shadowmetrics.MirrorCountTracker
 	// reconcileMu serializes List -> Build -> SetSnapshot so concurrent reconciliations
 	// can never overwrite a newer desired snapshot with an older List view.
 	reconcileMu sync.Mutex
@@ -315,6 +319,113 @@ func newCondition(
 		ObservedGeneration: policy.Generation,
 		Reason:             reason,
 		Message:            message,
+	}
+}
+
+// SyncMirroredCounts fetches actual mirrored-request counts from the configured telemetry
+// source (Prometheus or Envoy /stats) and patches only status.totalRequestsMirrored on
+// each accepted ShadowPolicy whose counter changed. Temporary fetch failures or missing
+// metrics never reset existing policy counts.
+func (r *ShadowPolicyReconciler) SyncMirroredCounts(ctx context.Context) error {
+	if r.MetricsFetcher == nil {
+		return nil
+	}
+	logger := logf.FromContext(ctx)
+
+	counts, err := r.MetricsFetcher.FetchClusterMirroredCounts(ctx)
+	if err != nil {
+		logger.Error(err, "Failed to fetch Envoy mirrored request counts; preserving existing status values")
+		return err
+	}
+
+	var policyList trafficv1alpha1.ShadowPolicyList
+	if err := r.List(ctx, &policyList); err != nil {
+		logger.Error(err, "Failed to list ShadowPolicies for mirror counter sync")
+		return err
+	}
+
+	allPtrs := make([]*trafficv1alpha1.ShadowPolicy, 0, len(policyList.Items))
+	for i := range policyList.Items {
+		allPtrs = append(allPtrs, &policyList.Items[i])
+	}
+	accepted, _, _ := xds.PartitionValidAndConflictingPolicies(allPtrs)
+	clusterMap := xds.ResolvePolicyClusters(accepted)
+
+	if r.MirrorTracker == nil {
+		r.MirrorTracker = shadowmetrics.NewMirrorCountTracker()
+	}
+
+	activeUIDs := make(map[string]struct{}, len(accepted))
+	for _, p := range accepted {
+		uid := string(p.UID)
+		if uid == "" {
+			uid = p.Namespace + "/" + p.Name
+		}
+		activeUIDs[uid] = struct{}{}
+
+		key := p.Namespace + "/" + p.Name
+		names, ok := clusterMap[key]
+		if !ok || names.TargetCluster == "" {
+			continue
+		}
+		rawCount, present := counts[names.TargetCluster]
+		if !present {
+			// Metric temporarily missing or no traffic dispatched yet: never reset status to 0.
+			continue
+		}
+
+		newTotal := r.MirrorTracker.Observe(uid, names.TargetCluster, rawCount, p.Status.TotalRequestsMirrored)
+		if newTotal == p.Status.TotalRequestsMirrored {
+			continue
+		}
+
+		orig := p.DeepCopy()
+		p.Status.TotalRequestsMirrored = newTotal
+		if err := r.Status().Patch(ctx, p, client.MergeFrom(orig)); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			logger.Error(err, "Failed to patch ShadowPolicy totalRequestsMirrored", "name", key, "cluster", names.TargetCluster)
+			return err
+		}
+		logger.V(1).Info("Updated ShadowPolicy totalRequestsMirrored", "name", key, "cluster", names.TargetCluster, "total", newTotal)
+	}
+
+	r.MirrorTracker.Prune(activeUIDs)
+	return nil
+}
+
+// MirrorStatsSyncer periodically calls SyncMirroredCounts under manager lifecycle control.
+type MirrorStatsSyncer struct {
+	Reconciler *ShadowPolicyReconciler
+	Interval   time.Duration
+}
+
+// NeedLeaderElection ensures only the active leader updates ShadowPolicy status counters.
+func (s *MirrorStatsSyncer) NeedLeaderElection() bool {
+	return true
+}
+
+// Start runs the periodic mirror-counter sync loop until ctx is canceled.
+func (s *MirrorStatsSyncer) Start(ctx context.Context) error {
+	interval := s.Interval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	logger := logf.FromContext(ctx).WithName("mirror-stats-syncer")
+	logger.Info("Starting mirrored request counter syncer", "interval", interval.String())
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("Stopping mirrored request counter syncer")
+			return nil
+		case <-ticker.C:
+			_ = s.Reconciler.SyncMirroredCounts(ctx)
+		}
 	}
 }
 

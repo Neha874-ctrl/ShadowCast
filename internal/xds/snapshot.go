@@ -160,6 +160,28 @@ func PartitionValidAndConflictingPolicies(policies []*trafficv1alpha1.ShadowPoli
 	return accepted, invalid, conflicts
 }
 
+// PolicyClusterNames holds the collision-free Envoy cluster names assigned to a ShadowPolicy.
+type PolicyClusterNames struct {
+	SourceCluster string
+	TargetCluster string
+}
+
+// ResolvePolicyClusters returns the exact Envoy source and target cluster names assigned
+// to each policy, keyed by "<namespace>/<name>". This is the single source of truth shared
+// by snapshot generation and Prometheus/Envoy mirror-counter association.
+func ResolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) map[string]PolicyClusterNames {
+	resolved := resolvePolicyClusters(policies)
+	out := make(map[string]PolicyClusterNames, len(resolved))
+	for _, rp := range resolved {
+		key := rp.policy.Namespace + "/" + rp.policy.Name
+		out[key] = PolicyClusterNames{
+			SourceCluster: rp.sourceCluster,
+			TargetCluster: rp.targetCluster,
+		}
+	}
+	return out
+}
+
 // resolvePolicyClusters keeps short Envoy cluster names when unique across namespaces
 // (preserving Prometheus/Grafana labels) and qualifies colliding cross-namespace names
 // as "<service>.<namespace>".

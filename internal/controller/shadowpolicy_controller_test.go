@@ -19,10 +19,12 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
@@ -37,8 +39,35 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
+	shadowmetrics "github.com/neha874-ctrl/shadowcast/internal/metrics"
 	"github.com/neha874-ctrl/shadowcast/internal/xds"
 )
+
+type fakeMirrorFetcher struct {
+	mu     sync.Mutex
+	counts map[string]int64
+	err    error
+}
+
+func (f *fakeMirrorFetcher) FetchClusterMirroredCounts(_ context.Context) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	cp := make(map[string]int64, len(f.counts))
+	for k, v := range f.counts {
+		cp[k] = v
+	}
+	return cp, nil
+}
+
+func (f *fakeMirrorFetcher) set(counts map[string]int64, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.counts = counts
+	f.err = err
+}
 
 func mirrorPercentFor(snap cachev3.ResourceSnapshot, sourceCluster, targetCluster string) (uint32, bool) {
 	rcRes, ok := snap.GetResources(resource.RouteType)["local_route"]
@@ -382,6 +411,97 @@ var _ = Describe("ShadowPolicy Controller", func() {
 			snapAfter, err := snapshotCache.GetSnapshot(TargetNodeID)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(snapAfter.GetVersion(resource.ClusterType)).To(Equal(prevVersion))
+		})
+
+		It("should populate independent totalRequestsMirrored counters, preserve unrelated status fields, and survive failures/resets", func() {
+			nnA := types.NamespacedName{Name: "count-a", Namespace: "default"}
+			nnB := types.NamespacedName{Name: "count-b", Namespace: "default"}
+			defer cleanup(nnA, nnB)
+
+			// Both policies share the SAME sourceService with DISTINCT shadow targets
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnA.Name, Namespace: nnA.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "shared-src", TargetService: "shadow-count-a", MirrorPercentage: 25},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnB.Name, Namespace: nnB.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "shared-src", TargetService: "shadow-count-b", MirrorPercentage: 50},
+			})).To(Succeed())
+
+			fetcher := &fakeMirrorFetcher{
+				counts: map[string]int64{
+					"shared-src":     999, // primary count must NEVER be used!
+					"shadow-count-a": 12,
+					"shadow-count-b": 34,
+				},
+			}
+			reconciler := &ShadowPolicyReconciler{
+				Client:         k8sClient,
+				Scheme:         k8sClient.Scheme(),
+				SnapshotCache:  cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
+				MetricsFetcher: fetcher,
+				MirrorTracker:  shadowmetrics.NewMirrorCountTracker(),
+			}
+
+			// Reconcile both policies so Active=True and Conditions are set
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnA})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnB})
+			Expect(err).NotTo(HaveOccurred())
+
+			// First sync populates each policy's independent target counter
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			var pA, pB trafficv1alpha1.ShadowPolicy
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(12)))
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(34)))
+			// Unrelated status fields must remain intact
+			Expect(pA.Status.Active).To(BeTrue())
+			Expect(meta.IsStatusConditionTrue(pA.Status.Conditions, ConditionReady)).To(BeTrue())
+
+			// Unchanged counts must NOT trigger another API write (ResourceVersion unchanged)
+			rvA := pA.ResourceVersion
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(pA.ResourceVersion).To(Equal(rvA))
+
+			// Temporary Prometheus failure must NOT reset counts to zero
+			fetcher.set(nil, errors.New("prometheus unavailable"))
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(12)))
+
+			// Missing metric for policy A must preserve A's count while updating B
+			fetcher.set(map[string]int64{"shadow-count-b": 40}, nil)
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(12)))
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(40)))
+
+			// Envoy counter reset for shadow-count-b (40 -> 5 => 45)
+			fetcher.set(map[string]int64{"shadow-count-a": 15, "shadow-count-b": 5}, nil)
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(15)))
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(45)))
+
+			// Deleting policy A must not affect policy B
+			Expect(k8sClient.Delete(ctx, &pA)).To(Succeed())
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(45)))
+
+			// MirrorStatsSyncer stops cleanly on context cancel
+			syncCtx, syncCancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() {
+				done <- (&MirrorStatsSyncer{Reconciler: reconciler, Interval: 50 * time.Millisecond}).Start(syncCtx)
+			}()
+			syncCancel()
+			Eventually(done, 2*time.Second).Should(Receive(BeNil()))
 		})
 	})
 })

@@ -237,7 +237,7 @@ spec:
 | `spec.ignoredFields` | `[]string` | Optional response fields to ignore during diffing |
 | `spec.headers` | `[]HeaderMatch` | Optional header matchers (`name`, `value`, `exact`) |
 | `status.active` | `bool` | Set `true` after successful snapshot reconciliation |
-| `status.totalRequestsMirrored` | `int64` | Defined in CRD schema (`omitempty`), not yet populated by the controller |
+| `status.totalRequestsMirrored` | `int64` | Cumulative requests dispatched by Envoy to the policy's shadow cluster (`envoy_cluster_upstream_rq_total` via `--prometheus-url` or Envoy `/stats` via `--envoy-admin-url`), updated every `--mirror-stats-interval` (default `15s`) with monotonic reset handling; see limitations below |
 | `status.conditions` | `[]metav1.Condition` | Standard Kubernetes condition list |
 
 ---

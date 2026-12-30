@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -38,6 +39,7 @@ import (
 
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
 	"github.com/neha874-ctrl/shadowcast/internal/controller"
+	shadowmetrics "github.com/neha874-ctrl/shadowcast/internal/metrics"
 	"github.com/neha874-ctrl/shadowcast/internal/xds"
 	// +kubebuilder:scaffold:imports
 )
@@ -64,6 +66,8 @@ func main() {
 	var probeAddr string
 	var xdsPort int
 	var envoyAdminURL string
+	var prometheusURL string
+	var mirrorStatsInterval time.Duration
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
@@ -73,6 +77,10 @@ func main() {
 	flag.IntVar(&xdsPort, "xds-port", 18000, "The port the Envoy xDS v3 gRPC server binds to.")
 	flag.StringVar(&envoyAdminURL, "envoy-admin-url", os.Getenv("ENVOY_ADMIN_URL"),
 		"Optional Envoy admin URL (e.g. http://127.0.0.1:9901) used to verify /config_dump sync.")
+	flag.StringVar(&prometheusURL, "prometheus-url", os.Getenv("PROMETHEUS_URL"),
+		"Optional Prometheus base URL (e.g. http://localhost:9090) used to populate status.totalRequestsMirrored.")
+	flag.DurationVar(&mirrorStatsInterval, "mirror-stats-interval", 15*time.Second,
+		"Polling interval for syncing status.totalRequestsMirrored from Prometheus or Envoy /stats.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -162,19 +170,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize Envoy xDS Snapshot Cache and stream connection tracker
+	// Initialize Envoy xDS Snapshot Cache, stream connection tracker, and mirror stats fetcher
 	snapshotCache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
 	xdsTracker := xds.NewConnectionTracker()
+	var mirrorFetcher shadowmetrics.MirrorStatsFetcher
+	if prometheusURL != "" {
+		mirrorFetcher = shadowmetrics.NewPrometheusMirrorFetcher(prometheusURL, os.Getenv("MIRROR_COUNT_PROMQL"))
+		setupLog.Info("Configured Prometheus source for status.totalRequestsMirrored", "url", prometheusURL)
+	} else if envoyAdminURL != "" {
+		mirrorFetcher = shadowmetrics.NewEnvoyAdminMirrorFetcher(envoyAdminURL)
+		setupLog.Info("Configured Envoy admin /stats source for status.totalRequestsMirrored", "url", envoyAdminURL)
+	}
+	reconciler := &controller.ShadowPolicyReconciler{
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		SnapshotCache:  snapshotCache,
+		Tracker:        xdsTracker,
+		EnvoyAdminURL:  envoyAdminURL,
+		MetricsFetcher: mirrorFetcher,
+		MirrorTracker:  shadowmetrics.NewMirrorCountTracker(),
+	}
 	// Set up ShadowPolicy Reconciler with SnapshotCache and xDS ACK tracker
-	if err := (&controller.ShadowPolicyReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		SnapshotCache: snapshotCache,
-		Tracker:       xdsTracker,
-		EnvoyAdminURL: envoyAdminURL,
-	}).SetupWithManager(mgr); err != nil {
+	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shadowpolicy")
 		os.Exit(1)
+	}
+	if mirrorFetcher != nil {
+		if err := mgr.Add(&controller.MirrorStatsSyncer{
+			Reconciler: reconciler,
+			Interval:   mirrorStatsInterval,
+		}); err != nil {
+			setupLog.Error(err, "Failed to register mirror stats syncer")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 
