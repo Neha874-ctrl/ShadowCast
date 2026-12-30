@@ -19,8 +19,10 @@
 
 set -euo pipefail
 
-# --- Configurable paths & defaults (no hardcoded username) ---
-PROJECT_DIR="${SHADOWCAST_HOME:-$HOME/ShadowCast}"
+# --- Configurable paths & defaults (resolved dynamically from script location) ---
+SCRIPT_REAL_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_REAL_PATH")" && pwd)"
+PROJECT_DIR="${SHADOWCAST_HOME:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 STATE_DIR="${SHADOWCAST_STATE_DIR:-$HOME/.local/state/shadowcast}"
 CONFIG_DIR="${SHADOWCAST_CONFIG_DIR:-$HOME/.config/shadowcast}"
 CONFIG_FILE="$CONFIG_DIR/config.toml"
@@ -45,7 +47,7 @@ OPERATOR_PROBE_PORT="${SHADOWCAST_OPERATOR_PROBE_PORT:-8081}"
 OPERATOR_METRICS_PORT="${SHADOWCAST_OPERATOR_METRICS_PORT:-8082}"
 
 BACKEND_UVICORN="$PROJECT_DIR/backend/.venv/bin/uvicorn"
-GTK_BIN="$PROJECT_DIR/desktop-gtk/.venv/bin/shadowcast-gtk"
+GTK_BIN="${SHADOWCAST_GTK_CMD:-$PROJECT_DIR/desktop-gtk/.venv/bin/shadowcast-gtk}"
 
 LOG_LAUNCHER="${SHADOWCAST_LAUNCHER_LOG:-$STATE_DIR/launcher.log}"
 LOG_BACKEND="${SHADOWCAST_BACKEND_LOG:-/tmp/shadowcast-backend.log}"
@@ -371,7 +373,7 @@ is_verified_shadowcast_operator_pid() {
   args=$(ps -o args= -p "$pid" 2>/dev/null || echo "")
   [[ -n "$args" ]] || return 1
   # Explicit ShadowCast operator signatures only (never generic go-build match)
-  [[ "$args" == *"shadowcast-manager"* || "$args" == *"cmd/main.go"* || "$args" == *"shadowcast-controller"* ]]
+  [[ "$args" == *"shadowcast-manager"* || "$args" == *"shadowcast-operator"* || "$args" == *"cmd/main.go"* || "$args" == *"shadowcast-controller"* ]]
 }
 
 is_verified_envoy_pf_pid() {
@@ -680,25 +682,31 @@ if (( probe_busy == 1 || metrics_busy == 1 )); then
 fi
 
 if (( operator_reuse == 0 )); then
-  log "INFO" "Starting Go Operator..."
+  log "INFO" "Starting Go Operator (xDS port 18000, Envoy listener ${ENVOY_INGRESS_LOCAL_PORT})..."
   printf '\n=== Go Operator started at %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_OPERATOR"
   if command -v setsid >/dev/null 2>&1; then
     (
       cd "$PROJECT_DIR"
-      exec setsid go run ./cmd/main.go \
-        --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
-        --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
-        --metrics-secure=false
+      exec env \
+        ENVOY_LISTENER_PORT="${ENVOY_INGRESS_LOCAL_PORT}" \
+        setsid go run ./cmd/main.go \
+          --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
+          --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
+          --metrics-secure=false \
+          --prometheus-url="http://127.0.0.1:${PROM_LOCAL_PORT}"
     ) >> "$LOG_OPERATOR" 2>&1 &
     OPERATOR_PID=$!
     register_owned "Go Operator" "$OPERATOR_PID" 1
   else
     (
       cd "$PROJECT_DIR"
-      exec go run ./cmd/main.go \
-        --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
-        --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
-        --metrics-secure=false
+      exec env \
+        ENVOY_LISTENER_PORT="${ENVOY_INGRESS_LOCAL_PORT}" \
+        go run ./cmd/main.go \
+          --health-probe-bind-address=":${OPERATOR_PROBE_PORT}" \
+          --metrics-bind-address=":${OPERATOR_METRICS_PORT}" \
+          --metrics-secure=false \
+          --prometheus-url="http://127.0.0.1:${PROM_LOCAL_PORT}"
     ) >> "$LOG_OPERATOR" 2>&1 &
     OPERATOR_PID=$!
     register_owned "Go Operator" "$OPERATOR_PID" 0

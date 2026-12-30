@@ -2,9 +2,10 @@
 Type=Application
 Name=ShadowCast Cockpit
 GenericName=Traffic Shadowing Monitor
-Comment=Native GTK4 control plane for ShadowCast Kubernetes traffic shadowing and live telemetry
-Exec=shadowcast-gtk
+Comment=One-click launcher for ShadowCast Kubernetes traffic shadowing and live telemetry
+Exec=shadowcast-launcher.sh
 Icon=io.shadowcast.Desktop
 Terminal=false
 Categories=Development;System;Network;Monitor;
+StartupNotify=true
 StartupWMClass=io.shadowcast.Desktop
