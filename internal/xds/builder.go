@@ -114,14 +114,14 @@ func buildHeaderMatchers(policy *trafficv1alpha1.ShadowPolicy) []*route.HeaderMa
 	return headerMatchers
 }
 
-func makeMirrorPolicies(policy *trafficv1alpha1.ShadowPolicy) []*route.RouteAction_RequestMirrorPolicy {
-	if policy.Spec.MirrorPercentage <= 0 {
+func makeMirrorPolicies(targetCluster string, mirrorPercentage int32) []*route.RouteAction_RequestMirrorPolicy {
+	if mirrorPercentage <= 0 {
 		return nil
 	}
-	mirrorPercent := min(uint32(policy.Spec.MirrorPercentage), 100)
+	mirrorPercent := min(uint32(mirrorPercentage), 100)
 	return []*route.RouteAction_RequestMirrorPolicy{
 		{
-			Cluster: policy.Spec.TargetService,
+			Cluster: targetCluster,
 			RuntimeFraction: &core.RuntimeFractionalPercent{
 				DefaultValue: &type_v3.FractionalPercent{
 					Numerator:   mirrorPercent,
@@ -132,7 +132,7 @@ func makeMirrorPolicies(policy *trafficv1alpha1.ShadowPolicy) []*route.RouteActi
 	}
 }
 
-func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy) *route.Route {
+func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy, sourceCluster, targetCluster string) *route.Route {
 	var stripHeaders []string
 	if shouldStripAuth(policy) {
 		stripHeaders = []string{"authorization", "cookie"}
@@ -149,9 +149,9 @@ func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy) *route.Route {
 		Action: &route.Route_Route{
 			Route: &route.RouteAction{
 				ClusterSpecifier: &route.RouteAction_Cluster{
-					Cluster: policy.Spec.SourceService,
+					Cluster: sourceCluster,
 				},
-				RequestMirrorPolicies: makeMirrorPolicies(policy),
+				RequestMirrorPolicies: makeMirrorPolicies(targetCluster, policy.Spec.MirrorPercentage),
 			},
 		},
 		RequestHeadersToRemove: stripHeaders,
@@ -159,92 +159,226 @@ func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy) *route.Route {
 }
 
 func makeRouteConfig(name string, policy *trafficv1alpha1.ShadowPolicy) *route.RouteConfiguration {
-	return makeMultiPolicyRouteConfig(name, []*trafficv1alpha1.ShadowPolicy{policy})
+	resolved := []resolvedPolicy{{
+		policy:        policy,
+		sourceCluster: policy.Spec.SourceService,
+		targetCluster: policy.Spec.TargetService,
+	}}
+	return makeMultiPolicyRouteConfig(name, resolved)
 }
 
-func makeMultiPolicyRouteConfig(name string, policies []*trafficv1alpha1.ShadowPolicy) *route.RouteConfiguration {
-	sorted := make([]*trafficv1alpha1.ShadowPolicy, 0, len(policies))
-	for _, p := range policies {
-		if p != nil {
-			sorted = append(sorted, p)
+func domainsForSource(sourceService, namespace string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(d string) {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
 	}
-	// Deterministic order: header-restricted policies come before catch-all routes
-	// so specific matches evaluate first; tie-break by namespace/name.
-	sort.Slice(sorted, func(i, j int) bool {
-		hi := len(sorted[i].Spec.Headers)
-		hj := len(sorted[j].Spec.Headers)
+	add(sourceService)
+	add(sourceService + ":*")
+	if namespace != "" {
+		add(fmt.Sprintf("%s.%s", sourceService, namespace))
+		add(fmt.Sprintf("%s.%s:*", sourceService, namespace))
+		add(fmt.Sprintf("%s.%s.svc.cluster.local", sourceService, namespace))
+		add(fmt.Sprintf("%s.%s.svc.cluster.local:*", sourceService, namespace))
+	}
+	return out
+}
+
+func buildRoutesForSource(sourceCluster string, entries []resolvedPolicy) []*route.Route {
+	// Sort deterministically: header-restricted policies first (most specific),
+	// then catch-all policies; tie-break by namespace/name.
+	sort.Slice(entries, func(i, j int) bool {
+		hi := len(entries[i].policy.Spec.Headers)
+		hj := len(entries[j].policy.Spec.Headers)
 		if hi != hj {
 			return hi > hj
 		}
-		ki := sorted[i].Namespace + "/" + sorted[i].Name
-		kj := sorted[j].Namespace + "/" + sorted[j].Name
+		ki := entries[i].policy.Namespace + "/" + entries[i].policy.Name
+		kj := entries[j].policy.Namespace + "/" + entries[j].policy.Name
 		return ki < kj
 	})
 
-	routes := make([]*route.Route, 0, len(sorted)+1)
-	// Group catch-all policies sharing the same primary cluster by merging mirror policies
-	// so multiple concurrent policies targeting the same source service all take effect.
-	mergedCatchAll := make(map[string]*route.Route)
-	var catchAllOrder []string
+	routes := make([]*route.Route, 0, len(entries)+1)
+	var mergedCatchAll *route.Route
+	seenTargets := make(map[string]bool)
 
-	for _, p := range sorted {
+	for _, entry := range entries {
+		p := entry.policy
 		if len(p.Spec.Headers) > 0 {
-			routes = append(routes, makeRouteForPolicy(p))
+			routes = append(routes, makeRouteForPolicy(p, entry.sourceCluster, entry.targetCluster))
 			continue
 		}
-		if existing, ok := mergedCatchAll[p.Spec.SourceService]; ok {
-			action := existing.GetRoute()
-			mirrors := makeMirrorPolicies(p)
-			if len(mirrors) > 0 {
-				action.RequestMirrorPolicies = append(action.RequestMirrorPolicies, mirrors...)
+
+		if mergedCatchAll == nil {
+			r := makeRouteForPolicy(p, entry.sourceCluster, entry.targetCluster)
+			if p.Spec.MirrorPercentage > 0 {
+				seenTargets[entry.targetCluster] = true
 			}
-			if shouldStripAuth(p) && len(existing.RequestHeadersToRemove) == 0 {
-				existing.RequestHeadersToRemove = []string{"authorization", "cookie"}
-			}
-			existing.Name = existing.Name + "," + fmt.Sprintf("%s-%s", p.Namespace, p.Name)
-		} else {
-			r := makeRouteForPolicy(p)
-			mergedCatchAll[p.Spec.SourceService] = r
-			catchAllOrder = append(catchAllOrder, p.Spec.SourceService)
+			mergedCatchAll = r
+			continue
+		}
+
+		// Merge distinct shadow targets sharing the same source cluster onto one catch-all route
+		// so multiple non-conflicting policies all take effect without duplicate route names.
+		if p.Spec.MirrorPercentage > 0 && !seenTargets[entry.targetCluster] {
+			action := mergedCatchAll.GetRoute()
+			action.RequestMirrorPolicies = append(
+				action.RequestMirrorPolicies,
+				makeMirrorPolicies(entry.targetCluster, p.Spec.MirrorPercentage)...,
+			)
+			seenTargets[entry.targetCluster] = true
+		}
+		if shouldStripAuth(p) && len(mergedCatchAll.RequestHeadersToRemove) == 0 {
+			mergedCatchAll.RequestHeadersToRemove = []string{"authorization", "cookie"}
+		}
+		mergedCatchAll.Name = mergedCatchAll.Name + "," + fmt.Sprintf("%s-%s", p.Namespace, p.Name)
+	}
+
+	if mergedCatchAll != nil {
+		// Sort merged mirror policies deterministically by cluster name.
+		mirrors := mergedCatchAll.GetRoute().GetRequestMirrorPolicies()
+		sort.Slice(mirrors, func(i, j int) bool {
+			return mirrors[i].GetCluster() < mirrors[j].GetCluster()
+		})
+		routes = append(routes, mergedCatchAll)
+	}
+
+	// Primary-only fallback within this source's virtual host when header rules didn't match.
+	routes = append(routes, &route.Route{
+		Name: fmt.Sprintf("shadowcast-fallback-%s", sourceCluster),
+		Match: &route.RouteMatch{
+			PathSpecifier: &route.RouteMatch_Prefix{
+				Prefix: "/",
+			},
+		},
+		Action: &route.Route_Route{
+			Route: &route.RouteAction{
+				ClusterSpecifier: &route.RouteAction_Cluster{
+					Cluster: sourceCluster,
+				},
+			},
+		},
+	})
+	return routes
+}
+
+func makeMultiPolicyRouteConfig(name string, entries []resolvedPolicy) *route.RouteConfiguration {
+	if len(entries) == 0 {
+		return makeBaselineRouteConfig(name)
+	}
+
+	bySource := make(map[string][]resolvedPolicy)
+	for _, entry := range entries {
+		if entry.policy == nil {
+			continue
+		}
+		bySource[entry.sourceCluster] = append(bySource[entry.sourceCluster], entry)
+	}
+
+	sourceClusters := make([]string, 0, len(bySource))
+	for sc := range bySource {
+		sourceClusters = append(sourceClusters, sc)
+	}
+	sort.Strings(sourceClusters)
+
+	// Single distinct source cluster: match all hosts ("*") for full backward compatibility
+	// with localhost / port-forward requests.
+	if len(sourceClusters) == 1 {
+		sc := sourceClusters[0]
+		return &route.RouteConfiguration{
+			Name: name,
+			VirtualHosts: []*route.VirtualHost{
+				{
+					Name:    "shadowcast_vh",
+					Domains: []string{"*", "127.0.0.1:*", "localhost:*"},
+					Routes:  buildRoutesForSource(sc, bySource[sc]),
+				},
+			},
 		}
 	}
 
-	sort.Strings(catchAllOrder)
-	for _, src := range catchAllOrder {
-		routes = append(routes, mergedCatchAll[src])
-	}
-
-	// Default fallback route: send unmatched traffic directly to primary without mirroring.
-	if len(sorted) > 0 {
-		primaryCluster := sorted[0].Spec.SourceService
-		if len(catchAllOrder) > 0 {
-			primaryCluster = catchAllOrder[0]
-		}
-		routes = append(routes, &route.Route{
-			Name: "shadowcast-fallback",
-			Match: &route.RouteMatch{
-				PathSpecifier: &route.RouteMatch_Prefix{
-					Prefix: "/",
-				},
-			},
-			Action: &route.Route_Route{
-				Route: &route.RouteAction{
-					ClusterSpecifier: &route.RouteAction_Cluster{
-						Cluster: primaryCluster,
-					},
-				},
-			},
+	// Multiple distinct source clusters: isolate each source into its own host-based VirtualHost
+	// so policies for payment-primary and order-primary never shadow each other!
+	vhosts := make([]*route.VirtualHost, 0, len(sourceClusters)+1)
+	for _, sc := range sourceClusters {
+		srcEntries := bySource[sc]
+		sort.Slice(srcEntries, func(i, j int) bool {
+			return srcEntries[i].policy.Namespace+"/"+srcEntries[i].policy.Name <
+				srcEntries[j].policy.Namespace+"/"+srcEntries[j].policy.Name
+		})
+		domains := domainsForSource(srcEntries[0].policy.Spec.SourceService, srcEntries[0].policy.Namespace)
+		vhosts = append(vhosts, &route.VirtualHost{
+			Name:    fmt.Sprintf("shadowcast_vh_%s", sc),
+			Domains: domains,
+			Routes:  buildRoutesForSource(sc, srcEntries),
 		})
 	}
 
+	// Explicit default VirtualHost for unmatched Host headers: do NOT silently misroute
+	// one service's traffic to another service's cluster.
+	vhosts = append(vhosts, &route.VirtualHost{
+		Name:    "shadowcast_unmatched_vh",
+		Domains: []string{"*"},
+		Routes: []*route.Route{
+			{
+				Name: "shadowcast-unmatched-host",
+				Match: &route.RouteMatch{
+					PathSpecifier: &route.RouteMatch_Prefix{
+						Prefix: "/",
+					},
+				},
+				Action: &route.Route_DirectResponse{
+					DirectResponse: &route.DirectResponseAction{
+						Status: 404,
+						Body: &core.DataSource{
+							Specifier: &core.DataSource_InlineString{
+								InlineString: "ShadowCast: no matching ShadowPolicy VirtualHost for this Host header\n",
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	return &route.RouteConfiguration{
+		Name:         name,
+		VirtualHosts: vhosts,
+	}
+}
+
+// makeBaselineRouteConfig creates a valid, zero-cluster route configuration when no
+// ShadowPolicies exist and no explicit DefaultPrimaryService is configured.
+func makeBaselineRouteConfig(name string) *route.RouteConfiguration {
 	return &route.RouteConfiguration{
 		Name: name,
 		VirtualHosts: []*route.VirtualHost{
 			{
-				Name:    "shadowcast_vh",
-				Domains: []string{"*", "127.0.0.1:*", "localhost:*"},
-				Routes:  routes,
+				Name:    "shadowcast_baseline_vh",
+				Domains: []string{"*"},
+				Routes: []*route.Route{
+					{
+						Name: "shadowcast-baseline-no-policy",
+						Match: &route.RouteMatch{
+							PathSpecifier: &route.RouteMatch_Prefix{
+								Prefix: "/",
+							},
+						},
+						Action: &route.Route_DirectResponse{
+							DirectResponse: &route.DirectResponseAction{
+								Status: 503,
+								Body: &core.DataSource{
+									Specifier: &core.DataSource_InlineString{
+										InlineString: "ShadowCast baseline: no active ShadowPolicy configured\n",
+									},
+								},
+							},
+						},
+					},
+				},
 			},
 		},
 	}

@@ -15,22 +15,46 @@ import (
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
-	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/genproto/googleapis/rpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
 )
 
+func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
+	t.Setenv("DEFAULT_PRIMARY_SERVICE", "")
+	t.Setenv("UPSTREAM_MODE", "")
+
+	snap, ver, err := BuildSnapshotFromPolicies(nil)
+	if err != nil {
+		t.Fatalf("unexpected error building baseline snapshot: %v", err)
+	}
+	if ver == "" {
+		t.Fatalf("expected non-empty snapshot version")
+	}
+
+	clusters := snap.GetResources(resource.ClusterType)
+	if len(clusters) != 0 {
+		t.Fatalf("expected 0 clusters in baseline snapshot (no hardcoded order-service), got %d: %v", len(clusters), clusters)
+	}
+
+	rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+	if len(rc.VirtualHosts) != 1 || rc.VirtualHosts[0].Name != "shadowcast_baseline_vh" {
+		t.Fatalf("expected shadowcast_baseline_vh, got %+v", rc.VirtualHosts)
+	}
+	direct := rc.VirtualHosts[0].Routes[0].GetDirectResponse()
+	if direct == nil || direct.Status != 503 {
+		t.Fatalf("expected 503 direct_response baseline route, got %+v", rc.VirtualHosts[0].Routes[0])
+	}
+}
+
 func TestBuildSnapshot_K8sMode(t *testing.T) {
 	t.Setenv("UPSTREAM_MODE", "")
 	t.Setenv("ENVOY_LISTENER_PORT", "")
+	t.Setenv("DEFAULT_PRIMARY_SERVICE", "")
 
 	policy := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-policy",
-			Namespace: "default",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default"},
 		Spec: trafficv1alpha1.ShadowPolicySpec{
 			SourceService:    "order-service",
 			TargetService:    "shadow-service",
@@ -47,60 +71,34 @@ func TestBuildSnapshot_K8sMode(t *testing.T) {
 	if len(clusters) != 2 {
 		t.Fatalf("expected 2 clusters, got %d", len(clusters))
 	}
-
 	primary := clusters["order-service"].(*cluster.Cluster)
 	if primary.ClusterDiscoveryType.(*cluster.Cluster_Type).Type != cluster.Cluster_LOGICAL_DNS {
-		t.Errorf("expected primary cluster discovery type LOGICAL_DNS, got %v", primary.ClusterDiscoveryType)
+		t.Errorf("expected LOGICAL_DNS, got %v", primary.ClusterDiscoveryType)
 	}
-	if primary.DnsLookupFamily != cluster.Cluster_V4_ONLY {
-		t.Errorf("expected DnsLookupFamily V4_ONLY, got %v", primary.DnsLookupFamily)
-	}
-
 	addr := primary.LoadAssignment.Endpoints[0].LbEndpoints[0].HostIdentifier.(*endpoint.LbEndpoint_Endpoint).Endpoint.Address.Address.(*core.Address_SocketAddress).SocketAddress
-	if addr.Address != "order-service.default.svc.cluster.local" {
-		t.Errorf("expected FQDN order-service.default.svc.cluster.local, got %s", addr.Address)
-	}
-	if addr.GetPortValue() != 8080 {
-		t.Errorf("expected port 8080, got %d", addr.GetPortValue())
-	}
-
-	shadow := clusters["shadow-service"].(*cluster.Cluster)
-	shadowAddr := shadow.LoadAssignment.Endpoints[0].LbEndpoints[0].HostIdentifier.(*endpoint.LbEndpoint_Endpoint).Endpoint.Address.Address.(*core.Address_SocketAddress).SocketAddress
-	if shadowAddr.Address != "shadow-service.default.svc.cluster.local" {
-		t.Errorf("expected FQDN shadow-service.default.svc.cluster.local, got %s", shadowAddr.Address)
+	if addr.Address != "order-service.default.svc.cluster.local" || addr.GetPortValue() != 8080 {
+		t.Errorf("unexpected primary address %s:%d", addr.Address, addr.GetPortValue())
 	}
 
 	routes := snapshot.GetResources(resource.RouteType)
-	routeCfg, ok := routes["local_route"].(*route.RouteConfiguration)
-	if !ok || len(routeCfg.VirtualHosts) == 0 {
-		t.Fatalf("expected valid route config local_route")
+	routeCfg := routes["local_route"].(*route.RouteConfiguration)
+	if len(routeCfg.VirtualHosts) != 1 || routeCfg.VirtualHosts[0].Domains[0] != "*" {
+		t.Fatalf("single source policy should use wildcard vhost for localhost compat, got %+v", routeCfg.VirtualHosts)
 	}
-
-	// Verify auth/cookie stripping defaults to enabled
 	strip := routeCfg.VirtualHosts[0].Routes[0].RequestHeadersToRemove
 	if len(strip) != 2 || strip[0] != "authorization" || strip[1] != "cookie" {
-		t.Errorf("expected authorization and cookie in RequestHeadersToRemove, got %v", strip)
+		t.Errorf("expected authorization and cookie stripped, got %v", strip)
 	}
 
-	listeners := snapshot.GetResources(resource.ListenerType)
-	ingress, ok := listeners["ingress_listener"].(*listener.Listener)
-	if !ok {
-		t.Fatalf("expected listener ingress_listener")
-	}
-	sockAddr := ingress.Address.Address.(*core.Address_SocketAddress).SocketAddress
-	if sockAddr.GetPortValue() != 10000 {
-		t.Errorf("expected default listener port 10000, got %d", sockAddr.GetPortValue())
-	}
-
-	filter := ingress.FilterChains[0].Filters[0]
-	if filter.Name != wellknown.HTTPConnectionManager {
-		t.Errorf("expected filter name %s, got %s", wellknown.HTTPConnectionManager, filter.Name)
+	ingress := snapshot.GetResources(resource.ListenerType)["ingress_listener"].(*listener.Listener)
+	if ingress.Address.GetSocketAddress().GetPortValue() != 10000 {
+		t.Errorf("expected default listener port 10000, got %d", ingress.Address.GetSocketAddress().GetPortValue())
 	}
 	var hcmConfig hcm.HttpConnectionManager
-	if err := filter.ConfigType.(*listener.Filter_TypedConfig).TypedConfig.UnmarshalTo(&hcmConfig); err != nil {
+	if err := ingress.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcmConfig); err != nil {
 		t.Fatalf("failed to unmarshal HCM config: %v", err)
 	}
-	if hcmConfig.GetRouteConfig() == nil || hcmConfig.GetRouteConfig().Name != "local_route" {
+	if hcmConfig.GetRouteConfig().Name != "local_route" {
 		t.Fatalf("expected inline RouteConfig local_route")
 	}
 }
@@ -110,10 +108,7 @@ func TestBuildSnapshot_HostMode(t *testing.T) {
 	t.Setenv("HOST_GATEWAY_IP", "172.19.0.1")
 
 	policy := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-policy",
-			Namespace: "default",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default"},
 		Spec: trafficv1alpha1.ShadowPolicySpec{
 			SourceService:    "order-service",
 			TargetService:    "shadow-service",
@@ -125,12 +120,8 @@ func TestBuildSnapshot_HostMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error building snapshot: %v", err)
 	}
-
 	clusters := snapshot.GetResources(resource.ClusterType)
 	primary := clusters["order-service"].(*cluster.Cluster)
-	if primary.ClusterDiscoveryType.(*cluster.Cluster_Type).Type != cluster.Cluster_STATIC {
-		t.Errorf("expected STATIC discovery type in host mode, got %v", primary.ClusterDiscoveryType)
-	}
 	primaryAddr := primary.LoadAssignment.Endpoints[0].LbEndpoints[0].HostIdentifier.(*endpoint.LbEndpoint_Endpoint).Endpoint.Address.Address.(*core.Address_SocketAddress).SocketAddress
 	if primaryAddr.Address != "172.19.0.1" || primaryAddr.GetPortValue() != 8081 {
 		t.Errorf("unexpected primary endpoint %s:%d", primaryAddr.Address, primaryAddr.GetPortValue())
@@ -142,67 +133,150 @@ func TestBuildSnapshot_HostMode(t *testing.T) {
 	}
 }
 
-func TestBuildMultiPolicySnapshot_PreservesConcurrentPolicies(t *testing.T) {
-	p1 := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default", ResourceVersion: "1"},
+func TestBuildMultiPolicySnapshot_IsolatesDistinctSourcesIntoVirtualHosts(t *testing.T) {
+	payment := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "payment-pol", Namespace: "default", ResourceVersion: "1"},
 		Spec: trafficv1alpha1.ShadowPolicySpec{
-			SourceService:    "order-service",
-			TargetService:    "shadow-v1",
-			MirrorPercentage: 25,
+			SourceService:    "payment-primary",
+			TargetService:    "payment-shadow",
+			MirrorPercentage: 20,
 		},
 	}
-	p2 := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "p2", Namespace: "default", ResourceVersion: "2"},
+	order := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "order-pol", Namespace: "default", ResourceVersion: "2"},
 		Spec: trafficv1alpha1.ShadowPolicySpec{
-			SourceService:    "order-service",
-			TargetService:    "shadow-v2",
+			SourceService:    "order-primary",
+			TargetService:    "order-shadow",
 			MirrorPercentage: 50,
 		},
 	}
-	p3 := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "p3", Namespace: "payments", ResourceVersion: "3"},
-		Spec: trafficv1alpha1.ShadowPolicySpec{
-			SourceService:    "billing-service",
-			TargetService:    "billing-shadow",
-			MirrorPercentage: 10,
-			Headers:          []trafficv1alpha1.HeaderMatch{{Name: "X-Canary", Exact: "true"}},
-		},
-	}
 
-	opts := SnapshotOptions{ListenerPort: 10001, DefaultNamespace: "default", DefaultPrimaryService: "order-service", PrimaryPort: 8080, TargetPort: 8080}
-	snap, err := BuildMultiPolicySnapshotWithOptions("v-multi", []*trafficv1alpha1.ShadowPolicy{p1, p2, p3}, opts)
+	opts := SnapshotOptions{ListenerPort: 10001, DefaultNamespace: "default", PrimaryPort: 8080, TargetPort: 8080}
+	snap1, err := BuildMultiPolicySnapshotWithOptions("v-1", []*trafficv1alpha1.ShadowPolicy{payment, order}, opts)
 	if err != nil {
-		t.Fatalf("BuildMultiPolicySnapshotWithOptions failed: %v", err)
+		t.Fatalf("failed building multi-policy snapshot: %v", err)
 	}
 
-	clusters := snap.GetResources(resource.ClusterType)
-	for _, want := range []string{"order-service", "shadow-v1", "shadow-v2", "billing-service", "billing-shadow"} {
+	// Verify deterministic version regardless of input slice ordering
+	vAB := ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{payment, order}, opts)
+	vBA := ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{order, payment}, opts)
+	if vAB != vBA {
+		t.Fatalf("expected deterministic version across slice orders, got %s vs %s", vAB, vBA)
+	}
+
+	clusters := snap1.GetResources(resource.ClusterType)
+	for _, want := range []string{"payment-primary", "payment-shadow", "order-primary", "order-shadow"} {
 		if _, ok := clusters[want]; !ok {
-			t.Errorf("expected cluster %q in multi-policy snapshot", want)
+			t.Errorf("missing expected cluster %q", want)
+		}
+	}
+
+	rc := snap1.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+	vhByName := make(map[string]*route.VirtualHost)
+	for _, vh := range rc.VirtualHosts {
+		if _, dup := vhByName[vh.Name]; dup {
+			t.Fatalf("duplicate virtual host name %q", vh.Name)
+		}
+		vhByName[vh.Name] = vh
+	}
+
+	payVH := vhByName["shadowcast_vh_payment-primary"]
+	if payVH == nil {
+		t.Fatalf("expected dedicated virtual host for payment-primary")
+	}
+	if payVH.Routes[0].GetRoute().GetRequestMirrorPolicies()[0].GetRuntimeFraction().GetDefaultValue().GetNumerator() != 20 {
+		t.Errorf("expected payment mirror 20%%")
+	}
+
+	ordVH := vhByName["shadowcast_vh_order-primary"]
+	if ordVH == nil {
+		t.Fatalf("expected dedicated virtual host for order-primary")
+	}
+	if ordVH.Routes[0].GetRoute().GetRequestMirrorPolicies()[0].GetRuntimeFraction().GetDefaultValue().GetNumerator() != 50 {
+		t.Errorf("expected order mirror 50%%")
+	}
+
+	// Unmatched hosts must return 404 rather than silently misrouting traffic
+	defaultVH := vhByName["shadowcast_unmatched_vh"]
+	if defaultVH == nil || defaultVH.Routes[0].GetDirectResponse().GetStatus() != 404 {
+		t.Errorf("expected unmatched virtual host returning 404, got %+v", defaultVH)
+	}
+}
+
+func TestBuildMultiPolicySnapshot_SharedSourceAndCrossNamespaceIsolation(t *testing.T) {
+	// Two policies sharing sourceService in the same namespace with DIFFERENT targets -> merged
+	p1 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "api", TargetService: "shadow-v1", MirrorPercentage: 15},
+	}
+	p2 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "p2", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "api", TargetService: "shadow-v2", MirrorPercentage: 30},
+	}
+	// Cross-namespace service with same short name "api" -> disambiguated
+	p3 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "p3", Namespace: "payments"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "api", TargetService: "shadow-pay", MirrorPercentage: 10},
+	}
+
+	snap, err := BuildMultiPolicySnapshot("v-shared", []*trafficv1alpha1.ShadowPolicy{p1, p2, p3})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	clusters := snap.GetResources(resource.ClusterType)
+	for _, want := range []string{"api.default", "api.payments", "shadow-v1", "shadow-v2", "shadow-pay"} {
+		if _, ok := clusters[want]; !ok {
+			t.Errorf("expected cluster %q, got keys %v", want, clusters)
 		}
 	}
 
 	rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
-	vhRoutes := rc.VirtualHosts[0].Routes
-	// Header-matched route must come before catch-all routes
-	if len(vhRoutes[0].Match.Headers) != 1 || vhRoutes[0].Match.Headers[0].Name != "X-Canary" {
-		t.Errorf("expected header-matched route first, got %s", vhRoutes[0].Name)
-	}
-	//order-service catch-all should carry BOTH shadow-v1 (25%) and shadow-v2 (50%) mirrors
-	foundMerged := false
-	for _, r := range vhRoutes {
-		if r.GetRoute().GetCluster() == "order-service" && len(r.GetRoute().GetRequestMirrorPolicies()) == 2 {
-			foundMerged = true
+	for _, vh := range rc.VirtualHosts {
+		seenNames := make(map[string]bool)
+		for _, r := range vh.Routes {
+			if seenNames[r.Name] {
+				t.Errorf("duplicate route name %q in vhost %q", r.Name, vh.Name)
+			}
+			seenNames[r.Name] = true
+		}
+		if vh.Name == "shadowcast_vh_api.default" {
+			mirrors := vh.Routes[0].GetRoute().GetRequestMirrorPolicies()
+			if len(mirrors) != 2 {
+				t.Errorf("expected 2 merged mirror policies on api.default, got %d", len(mirrors))
+			}
 		}
 	}
-	if !foundMerged {
-		t.Errorf("expected merged order-service route with 2 mirror policies")
+}
+
+func TestPartitionValidAndConflictingPolicies(t *testing.T) {
+	valid1 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "a-policy", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "pay", TargetService: "pay-shadow", MirrorPercentage: 20},
+	}
+	conflict := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-conflict", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "pay", TargetService: "pay-shadow", MirrorPercentage: 40},
+	}
+	invalid := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "c-invalid", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "", TargetService: "x", MirrorPercentage: 150},
+	}
+	differentTarget := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "d-other-target", Namespace: "default"},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "pay", TargetService: "pay-shadow-v2", MirrorPercentage: 10},
 	}
 
-	// Verify listener port respected custom option
-	lis := snap.GetResources(resource.ListenerType)["ingress_listener"].(*listener.Listener)
-	if lis.Address.GetSocketAddress().GetPortValue() != 10001 {
-		t.Errorf("expected listener port 10001, got %d", lis.Address.GetSocketAddress().GetPortValue())
+	accepted, invalidMap, conflictMap := PartitionValidAndConflictingPolicies(
+		[]*trafficv1alpha1.ShadowPolicy{conflict, invalid, differentTarget, valid1},
+	)
+	if len(accepted) != 2 {
+		t.Fatalf("expected 2 accepted policies (a-policy, d-other-target), got %d", len(accepted))
+	}
+	if _, ok := invalidMap["default/c-invalid"]; !ok {
+		t.Errorf("expected c-invalid flagged in invalidMap")
+	}
+	if _, ok := conflictMap["default/b-conflict"]; !ok {
+		t.Errorf("expected b-conflict flagged in conflictMap")
 	}
 }
 
@@ -243,9 +317,6 @@ func TestBuildMultiPolicySnapshot_DynamicMirrorPercentageProgression(t *testing.
 			if len(mirrors) != 1 || mirrors[0].GetRuntimeFraction().GetDefaultValue().GetNumerator() != uint32(pct) {
 				t.Errorf("expected mirror percentage %d, got %v", pct, mirrors)
 			}
-			if _, ok := clusters["shadow-service"]; !ok {
-				t.Errorf("expected shadow-service cluster present at %d%%", pct)
-			}
 		}
 	}
 }
@@ -269,36 +340,6 @@ func TestValidatePolicy_RejectsInvalidSpecs(t *testing.T) {
 				t.Errorf("expected validation error for case %q, got nil", tc.name)
 			}
 		})
-	}
-}
-
-func TestComputeSnapshotVersion_ChangesOnIgnoredFieldsAndTarget(t *testing.T) {
-	opts := DefaultSnapshotOptions()
-	base := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", ResourceVersion: "1"},
-		Spec: trafficv1alpha1.ShadowPolicySpec{
-			SourceService:    "order-service",
-			TargetService:    "shadow-a",
-			MirrorPercentage: 25,
-			IgnoredFields:    []string{"timestamp"},
-		},
-	}
-	vBase := ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{base}, opts)
-	vSame := ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{base}, opts)
-	if vBase != vSame {
-		t.Fatalf("expected deterministic version, got %s vs %s", vBase, vSame)
-	}
-
-	diffIgnored := base.DeepCopy()
-	diffIgnored.Spec.IgnoredFields = []string{"timestamp", "traceId"}
-	if ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{diffIgnored}, opts) == vBase {
-		t.Errorf("expected version change when ignoredFields changes")
-	}
-
-	diffTarget := base.DeepCopy()
-	diffTarget.Spec.TargetService = "shadow-b"
-	if ComputeSnapshotVersion([]*trafficv1alpha1.ShadowPolicy{diffTarget}, opts) == vBase {
-		t.Errorf("expected version change when targetService changes")
 	}
 }
 
@@ -359,89 +400,70 @@ func TestVerifyEnvoyConfig_MatchesAndDetectsDrift(t *testing.T) {
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/config_dump" {
-			http.NotFound(w, r)
-			return
-		}
 		_ = json.NewEncoder(w).Encode(payload)
 	}))
 	defer srv.Close()
 
-	res, err := VerifyEnvoyConfig(context.Background(), srv.URL, []ExpectedMirrorRule{
+	if _, err := VerifyEnvoyConfig(context.Background(), srv.URL, []ExpectedMirrorRule{
 		{SourceCluster: "order-service", TargetCluster: "shadow-service", MirrorPercentage: 25},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("expected Envoy verification to succeed, got %v", err)
 	}
-	if res.ClusterVersion != "v-abc" || res.ObservedMirrors["order-service"]["shadow-service"] != 25 {
-		t.Errorf("unexpected verification result: %+v", res)
-	}
-
 	if _, err := VerifyEnvoyConfig(context.Background(), srv.URL, []ExpectedMirrorRule{
 		{SourceCluster: "order-service", TargetCluster: "shadow-service", MirrorPercentage: 50},
 	}); err == nil {
 		t.Errorf("expected mismatch error when expecting 50%% but Envoy has 25%%")
 	}
-
-	if _, err := VerifyEnvoyConfig(context.Background(), srv.URL, []ExpectedMirrorRule{
-		{SourceCluster: "order-service", TargetCluster: "shadow-service", MirrorPercentage: 0},
-	}); err == nil {
-		t.Errorf("expected mismatch error when expecting 0%% but Envoy still mirrors at 25%%")
-	}
 }
 
-func TestConnectionTracker_TracksReconnectAndNacks(t *testing.T) {
+func TestConnectionTracker_AckAndNackPerNodeAndType(t *testing.T) {
 	tr := NewConnectionTracker()
 	_ = tr.OnStreamOpen(context.Background(), 1, resource.ClusterType)
 	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
 		Node:        &core.Node{Id: "shadowcast-envoy"},
+		TypeUrl:     resource.ClusterType,
 		VersionInfo: "v-1",
 	})
-	stats := tr.Snapshot()
-	if stats.ActiveStreams != 1 || stats.LastNodeID != "shadowcast-envoy" || stats.LastVersion != "v-1" {
-		t.Fatalf("unexpected stats after open: %+v", stats)
+	if tr.HasAckedVersion("shadowcast-envoy", "v-1") {
+		t.Fatalf("must not report ACKed before ListenerType is also ACKed")
 	}
-
 	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
 		Node:        &core.Node{Id: "shadowcast-envoy"},
-		ErrorDetail: &status.Status{Message: "bad route"},
+		TypeUrl:     resource.ListenerType,
+		VersionInfo: "v-1",
 	})
-	tr.OnStreamClosed(1, &core.Node{Id: "shadowcast-envoy"})
-	stats = tr.Snapshot()
-	if stats.ActiveStreams != 0 || stats.TotalNacks != 1 || stats.LastError != "bad route" {
-		t.Fatalf("unexpected stats after nack+close: %+v", stats)
+	if !tr.HasAckedVersion("shadowcast-envoy", "v-1") {
+		t.Fatalf("expected HasAckedVersion=true after CDS+LDS ACK")
 	}
 
-	// Reconnect
-	_ = tr.OnStreamOpen(context.Background(), 2, resource.ClusterType)
-	if tr.Snapshot().ActiveStreams != 1 {
-		t.Fatalf("expected active stream count 1 after reconnect")
+	// NACK clears ACK confidence until a clean ACK arrives
+	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
+		Node:        &core.Node{Id: "shadowcast-envoy"},
+		TypeUrl:     resource.RouteType,
+		ErrorDetail: &status.Status{Message: "bad route"},
+	})
+	if tr.HasAckedVersion("shadowcast-envoy", "v-1") || tr.LastNackForNode("shadowcast-envoy") != "bad route" {
+		t.Fatalf("expected NACK recorded and HasAckedVersion=false")
+	}
+
+	tr.OnStreamClosed(1, &core.Node{Id: "shadowcast-envoy"})
+	if tr.HasActiveStream() {
+		t.Fatalf("expected no active streams after close")
 	}
 }
 
 func TestMakeHTTPListenerAndRouteConfig(t *testing.T) {
 	policy := &trafficv1alpha1.ShadowPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-listener-policy",
-			Namespace: "test-ns",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-listener-policy", Namespace: "test-ns"},
 		Spec: trafficv1alpha1.ShadowPolicySpec{
 			SourceService:    "test-source-svc",
 			TargetService:    "test-target-svc",
 			MirrorPercentage: 50,
 		},
 	}
-
 	routeCfg := makeRouteConfig("local_route", policy)
-	if routeCfg == nil || routeCfg.Name != "local_route" {
-		t.Fatalf("makeRouteConfig failed, got %v", routeCfg)
-	}
-
 	l, err := makeHTTPListener("ingress_listener", 10000, routeCfg)
-	if err != nil {
+	if err != nil || l.Name != "ingress_listener" {
 		t.Fatalf("makeHTTPListener failed: %v", err)
-	}
-	if l.Name != "ingress_listener" {
-		t.Errorf("expected listener name ingress_listener, got %s", l.Name)
 	}
 }

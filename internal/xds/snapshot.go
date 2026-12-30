@@ -29,14 +29,22 @@ type SnapshotOptions struct {
 	TargetPort            uint32
 }
 
-// DefaultSnapshotOptions reads snapshot defaults from environment variables
-// while preserving backward-compatible defaults (port 10000, k8s DNS mode).
+// resolvedPolicy pairs a policy with its collision-free Envoy cluster names.
+type resolvedPolicy struct {
+	policy        *trafficv1alpha1.ShadowPolicy
+	sourceCluster string
+	targetCluster string
+}
+
+// DefaultSnapshotOptions reads snapshot defaults from environment variables.
+// DefaultPrimaryService intentionally defaults to empty so empty policy sets produce
+// a safe baseline snapshot without referencing nonexistent hardcoded services.
 func DefaultSnapshotOptions() SnapshotOptions {
 	opts := SnapshotOptions{
 		UpstreamMode:          os.Getenv("UPSTREAM_MODE"),
 		HostGatewayIP:         os.Getenv("HOST_GATEWAY_IP"),
 		ListenerPort:          DefaultListenerPort,
-		DefaultPrimaryService: "order-service",
+		DefaultPrimaryService: os.Getenv("DEFAULT_PRIMARY_SERVICE"),
 		DefaultNamespace:      "default",
 		PrimaryPort:           8080,
 		TargetPort:            8080,
@@ -45,9 +53,6 @@ func DefaultSnapshotOptions() SnapshotOptions {
 		if parsed, err := strconv.ParseUint(p, 10, 32); err == nil && parsed > 0 && parsed <= 65535 {
 			opts.ListenerPort = uint32(parsed)
 		}
-	}
-	if svc := os.Getenv("DEFAULT_PRIMARY_SERVICE"); svc != "" {
-		opts.DefaultPrimaryService = svc
 	}
 	if ns := os.Getenv("DEFAULT_NAMESPACE"); ns != "" {
 		opts.DefaultNamespace = ns
@@ -86,6 +91,111 @@ func ValidatePolicy(policy *trafficv1alpha1.ShadowPolicy) error {
 	return nil
 }
 
+// PartitionValidAndConflictingPolicies validates all policies deterministically and separates
+// active non-conflicting policies from invalid or duplicate/conflicting catch-all policies.
+// Conflicts are keyed by "<namespace>/<name>" -> human-readable error message.
+func PartitionValidAndConflictingPolicies(policies []*trafficv1alpha1.ShadowPolicy) (
+	accepted []*trafficv1alpha1.ShadowPolicy,
+	invalid map[string]error,
+	conflicts map[string]error,
+) {
+	invalid = make(map[string]error)
+	conflicts = make(map[string]error)
+
+	sorted := make([]*trafficv1alpha1.ShadowPolicy, 0, len(policies))
+	for _, p := range policies {
+		if p == nil || !p.DeletionTimestamp.IsZero() {
+			continue
+		}
+		sorted = append(sorted, p)
+	}
+	// Sort by CreationTimestamp ascending (oldest existing policy wins conflicts),
+	// then deterministically tie-break by namespace/name when timestamps are equal.
+	sort.Slice(sorted, func(i, j int) bool {
+		ti := sorted[i].CreationTimestamp.Time
+		tj := sorted[j].CreationTimestamp.Time
+		if !ti.Equal(tj) {
+			if ti.IsZero() {
+				return false
+			}
+			if tj.IsZero() {
+				return true
+			}
+			return ti.Before(tj)
+		}
+		return sorted[i].Namespace+"/"+sorted[i].Name < sorted[j].Namespace+"/"+sorted[j].Name
+	})
+
+	// Detect duplicate catch-all policies sharing (namespace, sourceService, targetService).
+	type pairKey struct {
+		namespace string
+		source    string
+		target    string
+	}
+	seenCatchAll := make(map[pairKey]string)
+
+	for _, p := range sorted {
+		key := p.Namespace + "/" + p.Name
+		if err := ValidatePolicy(p); err != nil {
+			invalid[key] = err
+			continue
+		}
+		if len(p.Spec.Headers) == 0 {
+			pk := pairKey{
+				namespace: p.Namespace,
+				source:    p.Spec.SourceService,
+				target:    p.Spec.TargetService,
+			}
+			if owner, exists := seenCatchAll[pk]; exists {
+				conflicts[key] = fmt.Errorf(
+					"conflicts with existing policy %s for %s -> %s in namespace %s",
+					owner, p.Spec.SourceService, p.Spec.TargetService, p.Namespace,
+				)
+				continue
+			}
+			seenCatchAll[pk] = key
+		}
+		accepted = append(accepted, p)
+	}
+	return accepted, invalid, conflicts
+}
+
+// resolvePolicyClusters keeps short Envoy cluster names when unique across namespaces
+// (preserving Prometheus/Grafana labels) and qualifies colliding cross-namespace names
+// as "<service>.<namespace>".
+func resolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) []resolvedPolicy {
+	nsBySvc := make(map[string]map[string]bool)
+	record := func(svc, ns string) {
+		if _, ok := nsBySvc[svc]; !ok {
+			nsBySvc[svc] = make(map[string]bool)
+		}
+		nsBySvc[svc][ns] = true
+	}
+	for _, p := range policies {
+		record(p.Spec.SourceService, p.Namespace)
+		if p.Spec.MirrorPercentage > 0 {
+			record(p.Spec.TargetService, p.Namespace)
+		}
+	}
+
+	clusterName := func(svc, ns string) string {
+		if len(nsBySvc[svc]) > 1 && ns != "" {
+			return fmt.Sprintf("%s.%s", svc, ns)
+		}
+		return svc
+	}
+
+	out := make([]resolvedPolicy, 0, len(policies))
+	for _, p := range policies {
+		out = append(out, resolvedPolicy{
+			policy:        p,
+			sourceCluster: clusterName(p.Spec.SourceService, p.Namespace),
+			targetCluster: clusterName(p.Spec.TargetService, p.Namespace),
+		})
+	}
+	return out
+}
+
 // ComputeSnapshotVersion returns a deterministic version hash across all active policies
 // so identical policy sets avoid redundant xDS churn while any spec change bumps the version.
 func ComputeSnapshotVersion(policies []*trafficv1alpha1.ShadowPolicy, opts SnapshotOptions) string {
@@ -104,8 +214,11 @@ func ComputeSnapshotVersion(policies []*trafficv1alpha1.ShadowPolicy, opts Snaps
 		opts.UpstreamMode, opts.HostGatewayIP, opts.ListenerPort,
 		opts.DefaultNamespace, opts.DefaultPrimaryService)
 	for _, p := range sorted {
-		fmt.Fprintf(h, "p=%s/%s;rv=%s;src=%s;tgt=%s;pct=%d;strip=%t;",
-			p.Namespace, p.Name, p.ResourceVersion,
+		// Hash semantic desired state (Generation + spec + strip-auth annotation),
+		// NOT ResourceVersion, because status updates bump ResourceVersion in Kubernetes
+		// and must NEVER trigger spurious xDS snapshot churn or invalidate Envoy ACKs.
+		fmt.Fprintf(h, "p=%s/%s;gen=%d;src=%s;tgt=%s;pct=%d;strip=%t;",
+			p.Namespace, p.Name, p.Generation,
 			p.Spec.SourceService, p.Spec.TargetService, p.Spec.MirrorPercentage,
 			shouldStripAuth(p))
 		for _, hdr := range p.Spec.Headers {
@@ -140,6 +253,25 @@ func resolveEndpoint(serviceName, namespace string, isTarget bool, opts Snapshot
 	return fmt.Sprintf("%s.%s.svc.cluster.local", serviceName, ns), port, cluster.Cluster_LOGICAL_DNS
 }
 
+// BuildSnapshotFromPolicies builds a complete, deterministic xDS snapshot and its version
+// from the full set of active Kubernetes ShadowPolicy resources.
+func BuildSnapshotFromPolicies(policies []trafficv1alpha1.ShadowPolicy, opts ...SnapshotOptions) (cachev3.ResourceSnapshot, string, error) {
+	so := DefaultSnapshotOptions()
+	if len(opts) > 0 {
+		so = opts[0]
+	}
+	ptrs := make([]*trafficv1alpha1.ShadowPolicy, 0, len(policies))
+	for i := range policies {
+		ptrs = append(ptrs, &policies[i])
+	}
+	version := ComputeSnapshotVersion(ptrs, so)
+	snap, err := BuildMultiPolicySnapshotWithOptions(version, ptrs, so)
+	if err != nil {
+		return nil, "", err
+	}
+	return snap, version, nil
+}
+
 // BuildSnapshot creates an xDS snapshot for a single ShadowPolicy (kept for compatibility).
 func BuildSnapshot(version string, policy *trafficv1alpha1.ShadowPolicy) (cachev3.ResourceSnapshot, error) {
 	return BuildMultiPolicySnapshotWithOptions(version, []*trafficv1alpha1.ShadowPolicy{policy}, DefaultSnapshotOptions())
@@ -160,23 +292,25 @@ func BuildMultiPolicySnapshotWithOptions(version string, policies []*trafficv1al
 		opts.ListenerPort = DefaultListenerPort
 	}
 
-	clusterMap := make(map[string]*cluster.Cluster)
 	validPolicies := make([]*trafficv1alpha1.ShadowPolicy, 0, len(policies))
-
 	for _, policy := range policies {
 		if err := ValidatePolicy(policy); err != nil {
 			return nil, fmt.Errorf("invalid policy %s/%s: %w", policy.Namespace, policy.Name, err)
 		}
 		validPolicies = append(validPolicies, policy)
+	}
 
-		if _, exists := clusterMap[policy.Spec.SourceService]; !exists {
-			host, port, disc := resolveEndpoint(policy.Spec.SourceService, policy.Namespace, false, opts)
-			clusterMap[policy.Spec.SourceService] = makeCluster(policy.Spec.SourceService, host, port, disc)
+	resolved := resolvePolicyClusters(validPolicies)
+	clusterMap := make(map[string]*cluster.Cluster)
+	for _, rp := range resolved {
+		if _, exists := clusterMap[rp.sourceCluster]; !exists {
+			host, port, disc := resolveEndpoint(rp.policy.Spec.SourceService, rp.policy.Namespace, false, opts)
+			clusterMap[rp.sourceCluster] = makeCluster(rp.sourceCluster, host, port, disc)
 		}
-		if policy.Spec.MirrorPercentage > 0 {
-			if _, exists := clusterMap[policy.Spec.TargetService]; !exists {
-				host, port, disc := resolveEndpoint(policy.Spec.TargetService, policy.Namespace, true, opts)
-				clusterMap[policy.Spec.TargetService] = makeCluster(policy.Spec.TargetService, host, port, disc)
+		if rp.policy.Spec.MirrorPercentage > 0 {
+			if _, exists := clusterMap[rp.targetCluster]; !exists {
+				host, port, disc := resolveEndpoint(rp.policy.Spec.TargetService, rp.policy.Namespace, true, opts)
+				clusterMap[rp.targetCluster] = makeCluster(rp.targetCluster, host, port, disc)
 			}
 		}
 	}
@@ -192,7 +326,7 @@ func BuildMultiPolicySnapshotWithOptions(version string, policies []*trafficv1al
 		clusters = append(clusters, clusterMap[name])
 	}
 
-	routeConfig := makeMultiPolicyRouteConfig(DefaultRouteConfigName, validPolicies)
+	routeConfig := makeMultiPolicyRouteConfig(DefaultRouteConfigName, resolved)
 	listener, err := makeHTTPListener(DefaultIngressName, opts.ListenerPort, routeConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create listener: %w", err)
@@ -214,26 +348,32 @@ func BuildMultiPolicySnapshotWithOptions(version string, policies []*trafficv1al
 	return snapshot, nil
 }
 
-// BuildFallbackSnapshot creates the primary-only xDS snapshot when no active ShadowPolicies exist.
+// BuildFallbackSnapshot creates a valid safe baseline xDS snapshot when no active ShadowPolicies exist.
 func BuildFallbackSnapshot(version string) (cachev3.ResourceSnapshot, error) {
 	return BuildFallbackSnapshotWithOptions(version, DefaultSnapshotOptions())
 }
 
-// BuildFallbackSnapshotWithOptions creates a primary-only fallback snapshot with explicit options.
+// BuildFallbackSnapshotWithOptions creates a baseline snapshot with zero hardcoded services
+// unless opts.DefaultPrimaryService is explicitly configured.
 func BuildFallbackSnapshotWithOptions(version string, opts SnapshotOptions) (cachev3.ResourceSnapshot, error) {
 	if opts.ListenerPort == 0 {
 		opts.ListenerPort = DefaultListenerPort
-	}
-	if opts.DefaultPrimaryService == "" {
-		opts.DefaultPrimaryService = "order-service"
 	}
 	if opts.DefaultNamespace == "" {
 		opts.DefaultNamespace = "default"
 	}
 
-	sourceHost, port, discoveryType := resolveEndpoint(opts.DefaultPrimaryService, opts.DefaultNamespace, false, opts)
-	primaryCluster := makeCluster(opts.DefaultPrimaryService, sourceHost, port, discoveryType)
-	routeConfig := makePrimaryOnlyRouteConfig(DefaultRouteConfigName, opts.DefaultPrimaryService)
+	var clusters []types.Resource
+	routeConfig := makeBaselineRouteConfig(DefaultRouteConfigName)
+
+	// Only attach a default primary cluster when the operator explicitly configured one.
+	if strings.TrimSpace(opts.DefaultPrimaryService) != "" {
+		sourceHost, port, discoveryType := resolveEndpoint(opts.DefaultPrimaryService, opts.DefaultNamespace, false, opts)
+		clusters = append(clusters, makeCluster(opts.DefaultPrimaryService, sourceHost, port, discoveryType))
+		routeConfig = makePrimaryOnlyRouteConfig(DefaultRouteConfigName, opts.DefaultPrimaryService)
+	} else {
+		clusters = []types.Resource{}
+	}
 
 	listener, err := makeHTTPListener(DefaultIngressName, opts.ListenerPort, routeConfig)
 	if err != nil {
@@ -244,7 +384,7 @@ func BuildFallbackSnapshotWithOptions(version string, opts SnapshotOptions) (cac
 		version,
 		map[resource.Type][]types.Resource{
 			resource.EndpointType: {},
-			resource.ClusterType:  {primaryCluster},
+			resource.ClusterType:  clusters,
 			resource.RouteType:    {routeConfig},
 			resource.ListenerType: {listener},
 		},

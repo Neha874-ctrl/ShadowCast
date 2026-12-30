@@ -165,11 +165,12 @@ func main() {
 	// Initialize Envoy xDS Snapshot Cache and stream connection tracker
 	snapshotCache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
 	xdsTracker := xds.NewConnectionTracker()
-	// Set up ShadowPolicy Reconciler with SnapshotCache
+	// Set up ShadowPolicy Reconciler with SnapshotCache and xDS ACK tracker
 	if err := (&controller.ShadowPolicyReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
 		SnapshotCache: snapshotCache,
+		Tracker:       xdsTracker,
 		EnvoyAdminURL: envoyAdminURL,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shadowpolicy")
@@ -187,6 +188,21 @@ func main() {
 	}
 
 	ctx := ctrl.SetupSignalHandler()
+
+	// Seed SnapshotCache with a valid, zero-cluster baseline snapshot so Envoy receives
+	// a healthy config on startup even before any ShadowPolicy resources exist.
+	baselineOpts := xds.DefaultSnapshotOptions()
+	baselineVer := xds.ComputeSnapshotVersion(nil, baselineOpts)
+	baselineSnap, err := xds.BuildFallbackSnapshotWithOptions(baselineVer, baselineOpts)
+	if err != nil {
+		setupLog.Error(err, "Failed to build initial baseline xDS snapshot")
+		os.Exit(1)
+	}
+	if err := snapshotCache.SetSnapshot(ctx, controller.TargetNodeID, baselineSnap); err != nil {
+		setupLog.Error(err, "Failed to seed initial baseline xDS snapshot")
+		os.Exit(1)
+	}
+	setupLog.Info("Seeded baseline xDS snapshot", "nodeID", controller.TargetNodeID, "version", baselineVer)
 
 	// Run xDS gRPC Server in background
 	go func() {

@@ -14,6 +14,7 @@ import (
 	listenerservice "github.com/envoyproxy/go-control-plane/envoy/service/listener/v3"
 	routeservice "github.com/envoyproxy/go-control-plane/envoy/service/route/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	serverv3 "github.com/envoyproxy/go-control-plane/pkg/server/v3"
 	"google.golang.org/grpc"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -29,18 +30,23 @@ type StreamStats struct {
 	LastError     string
 	LastUpdatedAt time.Time
 	TotalRequests int64
+	TotalAcks     int64
 	TotalNacks    int64
+	AckedVersions map[string]map[string]string // nodeID -> typeURL -> version
 }
 
-// ConnectionTracker tracks Envoy xDS stream lifecycle, versions, and NACK errors.
+// ConnectionTracker tracks Envoy xDS stream lifecycle, per-node ACKed versions, and NACK errors.
 type ConnectionTracker struct {
 	mu            sync.RWMutex
 	activeStreams map[int64]string
 	lastNodeID    string
 	lastVersion   string
 	lastError     string
+	nodeErrors    map[string]string
+	ackedVersions map[string]map[string]string // nodeID -> typeURL -> version
 	lastUpdatedAt time.Time
 	totalRequests int64
+	totalAcks     int64
 	totalNacks    int64
 }
 
@@ -48,6 +54,8 @@ type ConnectionTracker struct {
 func NewConnectionTracker() *ConnectionTracker {
 	return &ConnectionTracker{
 		activeStreams: make(map[int64]string),
+		nodeErrors:    make(map[string]string),
+		ackedVersions: make(map[string]map[string]string),
 	}
 }
 
@@ -55,6 +63,14 @@ func NewConnectionTracker() *ConnectionTracker {
 func (c *ConnectionTracker) Snapshot() StreamStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	ackedCopy := make(map[string]map[string]string, len(c.ackedVersions))
+	for node, byType := range c.ackedVersions {
+		m := make(map[string]string, len(byType))
+		for t, v := range byType {
+			m[t] = v
+		}
+		ackedCopy[node] = m
+	}
 	return StreamStats{
 		ActiveStreams: len(c.activeStreams),
 		LastNodeID:    c.lastNodeID,
@@ -62,8 +78,55 @@ func (c *ConnectionTracker) Snapshot() StreamStats {
 		LastError:     c.lastError,
 		LastUpdatedAt: c.lastUpdatedAt,
 		TotalRequests: c.totalRequests,
+		TotalAcks:     c.totalAcks,
 		TotalNacks:    c.totalNacks,
+		AckedVersions: ackedCopy,
 	}
+}
+
+// HasActiveStream reports whether at least one xDS stream is currently open.
+func (c *ConnectionTracker) HasActiveStream() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.activeStreams) > 0
+}
+
+// HasAckedVersion reports whether nodeID has ACKed the given snapshot version
+// without a subsequent NACK error on CDS, RDS, or LDS (for any tracked resource type,
+// requiring ClusterType and ListenerType when multiple types are tracked).
+func (c *ConnectionTracker) HasAckedVersion(nodeID, version string) bool {
+	if version == "" {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.nodeErrors[nodeID] != "" {
+		return false
+	}
+	byType := c.ackedVersions[nodeID]
+	if len(byType) == 0 {
+		return false
+	}
+	// Require Cluster and Listener ACKs when present, and all tracked types must match version.
+	if _, hasCDS := byType[resource.ClusterType]; !hasCDS {
+		return false
+	}
+	if _, hasLDS := byType[resource.ListenerType]; !hasLDS {
+		return false
+	}
+	for _, v := range byType {
+		if v != version {
+			return false
+		}
+	}
+	return true
+}
+
+// LastNackForNode returns the most recent NACK error message recorded for nodeID, if any.
+func (c *ConnectionTracker) LastNackForNode(nodeID string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.nodeErrors[nodeID]
 }
 
 func (c *ConnectionTracker) OnStreamOpen(_ context.Context, id int64, typeURL string) error {
@@ -98,16 +161,32 @@ func (c *ConnectionTracker) OnDeltaStreamClosed(id int64, node *core.Node) {
 func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
 	c.mu.Lock()
 	c.totalRequests++
+	nodeID := ""
 	if req.GetNode() != nil {
-		c.lastNodeID = req.GetNode().GetId()
+		nodeID = req.GetNode().GetId()
+		c.lastNodeID = nodeID
 	}
-	if req.GetVersionInfo() != "" {
-		c.lastVersion = req.GetVersionInfo()
-	}
+	typeURL := req.GetTypeUrl()
+	version := req.GetVersionInfo()
 	if req.GetErrorDetail() != nil {
 		c.totalNacks++
-		c.lastError = req.GetErrorDetail().GetMessage()
-		log.Info("Envoy rejected xDS update", "streamID", id, "nodeID", c.lastNodeID, "error", c.lastError)
+		errMsg := req.GetErrorDetail().GetMessage()
+		c.lastError = errMsg
+		if nodeID != "" {
+			c.nodeErrors[nodeID] = errMsg
+		}
+		log.Info("Envoy rejected xDS update", "streamID", id, "nodeID", nodeID, "typeURL", typeURL, "error", errMsg)
+	} else if version != "" {
+		c.totalAcks++
+		c.lastVersion = version
+		if nodeID != "" {
+			if _, ok := c.ackedVersions[nodeID]; !ok {
+				c.ackedVersions[nodeID] = make(map[string]string)
+			}
+			c.ackedVersions[nodeID][typeURL] = version
+			delete(c.nodeErrors, nodeID)
+		}
+		log.V(1).Info("Envoy ACKed xDS update", "streamID", id, "nodeID", nodeID, "typeURL", typeURL, "version", version)
 	}
 	c.lastUpdatedAt = time.Now().UTC()
 	c.mu.Unlock()
