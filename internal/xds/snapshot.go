@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	types "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -388,6 +391,9 @@ func BuildMultiPolicySnapshotWithOptions(version string, policies []*trafficv1al
 	if err != nil {
 		return nil, fmt.Errorf("failed to create snapshot: %w", err)
 	}
+	if err := ValidateSnapshot(snapshot); err != nil {
+		return nil, fmt.Errorf("generated multi-policy snapshot failed validation: %w", err)
+	}
 
 	return snapshot, nil
 }
@@ -436,6 +442,89 @@ func BuildFallbackSnapshotWithOptions(version string, opts SnapshotOptions) (cac
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fallback snapshot: %w", err)
 	}
+	if err := ValidateSnapshot(snapshot); err != nil {
+		return nil, fmt.Errorf("generated fallback snapshot failed validation: %w", err)
+	}
 
 	return snapshot, nil
+}
+
+// ValidateSnapshot verifies structural integrity for ShadowCast's inline-route LDS/CDS snapshots:
+// every listener embeds a valid RouteConfiguration, and every route/mirror cluster reference
+// resolves to a cluster present in the same snapshot (zero orphaned references).
+func ValidateSnapshot(snapshot cachev3.ResourceSnapshot) error {
+	if snapshot == nil {
+		return errors.New("snapshot cannot be nil")
+	}
+	clusters := snapshot.GetResources(resource.ClusterType)
+	listeners := snapshot.GetResources(resource.ListenerType)
+	if len(listeners) == 0 {
+		return errors.New("snapshot must contain at least one listener")
+	}
+
+	validateRouteCfg := func(rc *routev3.RouteConfiguration) error {
+		if rc == nil {
+			return errors.New("route configuration is nil")
+		}
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, rt := range vh.GetRoutes() {
+				act := rt.GetRoute()
+				if act == nil {
+					continue
+				}
+				src := act.GetCluster()
+				if src == "" {
+					return fmt.Errorf("route %q has empty cluster reference", rt.GetName())
+				}
+				if _, ok := clusters[src]; !ok {
+					return fmt.Errorf("route %q references missing cluster %q", rt.GetName(), src)
+				}
+				for _, mp := range act.GetRequestMirrorPolicies() {
+					tgt := mp.GetCluster()
+					if tgt == "" {
+						return fmt.Errorf("route %q has mirror policy with empty cluster", rt.GetName())
+					}
+					if _, ok := clusters[tgt]; !ok {
+						return fmt.Errorf("route %q mirror policy references missing cluster %q", rt.GetName(), tgt)
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	for name, res := range listeners {
+		lis, ok := res.(*listenerv3.Listener)
+		if !ok {
+			return fmt.Errorf("listener %q has unexpected type %T", name, res)
+		}
+		for _, fc := range lis.GetFilterChains() {
+			for _, f := range fc.GetFilters() {
+				typed := f.GetTypedConfig()
+				if typed == nil {
+					continue
+				}
+				var hcmCfg hcmv3.HttpConnectionManager
+				if err := typed.UnmarshalTo(&hcmCfg); err != nil {
+					return fmt.Errorf("listener %q filter %q failed to unmarshal HCM: %w", name, f.GetName(), err)
+				}
+				if rc := hcmCfg.GetRouteConfig(); rc != nil {
+					if err := validateRouteCfg(rc); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	for name, res := range snapshot.GetResources(resource.RouteType) {
+		rc, ok := res.(*routev3.RouteConfiguration)
+		if !ok {
+			return fmt.Errorf("route config %q has unexpected type %T", name, res)
+		}
+		if err := validateRouteCfg(rc); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -503,5 +503,64 @@ var _ = Describe("ShadowPolicy Controller", func() {
 			syncCancel()
 			Eventually(done, 2*time.Second).Should(Receive(BeNil()))
 		})
+
+		It("should fall back to a zero-cluster baseline when all policies are invalid or invalidated", func() {
+			nnInvalid := types.NamespacedName{Name: "all-invalid-1", Namespace: "default"}
+			nnDrop := types.NamespacedName{Name: "becomes-invalid", Namespace: "default"}
+			defer cleanup(nnInvalid, nnDrop)
+
+			// Scenario 2: Only invalid policy exists (URL scheme in sourceService passes CRD MinLength=1)
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnInvalid.Name, Namespace: nnInvalid.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "http://bad-svc", TargetService: "bad-tgt", MirrorPercentage: 10},
+			})).To(Succeed())
+
+			snapshotCache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
+			reconciler := &ShadowPolicyReconciler{
+				Client:        k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				SnapshotCache: snapshotCache,
+			}
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnInvalid})
+			Expect(err).NotTo(HaveOccurred())
+
+			snap, err := snapshotCache.GetSnapshot(TargetNodeID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(snap.GetResources(resource.ClusterType)).To(BeEmpty())
+
+			var fetched trafficv1alpha1.ShadowPolicy
+			Expect(k8sClient.Get(ctx, nnInvalid, &fetched)).To(Succeed())
+			Expect(fetched.Status.Active).To(BeFalse())
+			Expect(meta.IsStatusConditionFalse(fetched.Status.Conditions, ConditionValid)).To(BeTrue())
+			Expect(meta.IsStatusConditionFalse(fetched.Status.Conditions, ConditionReady)).To(BeTrue())
+
+			// Scenario 4: Previously valid policy becomes invalid -> falls back to clean zero-cluster baseline
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnDrop.Name, Namespace: nnDrop.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "good-src", TargetService: "good-tgt", MirrorPercentage: 25},
+			})).To(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnDrop})
+			Expect(err).NotTo(HaveOccurred())
+			snap, err = snapshotCache.GetSnapshot(TargetNodeID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(snap.GetResources(resource.ClusterType)).To(HaveKey("good-src"))
+
+			Expect(k8sClient.Get(ctx, nnDrop, &fetched)).To(Succeed())
+			fetched.Spec.SourceService = "http://invalidated-src"
+			Expect(k8sClient.Update(ctx, &fetched)).To(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnDrop})
+			Expect(err).NotTo(HaveOccurred())
+
+			snap, err = snapshotCache.GetSnapshot(TargetNodeID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(snap.GetResources(resource.ClusterType)).To(BeEmpty())
+			Expect(snap.GetResources(resource.ClusterType)).NotTo(HaveKey("order-service"))
+			Expect(snap.GetResources(resource.ClusterType)).NotTo(HaveKey("diferencia-service"))
+
+			Expect(k8sClient.Get(ctx, nnDrop, &fetched)).To(Succeed())
+			Expect(fetched.Status.Active).To(BeFalse())
+			Expect(meta.IsStatusConditionFalse(fetched.Status.Conditions, ConditionValid)).To(BeTrue())
+		})
 	})
 })

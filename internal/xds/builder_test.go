@@ -37,6 +37,24 @@ func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
 	if len(clusters) != 0 {
 		t.Fatalf("expected 0 clusters in baseline snapshot (no hardcoded order-service), got %d: %v", len(clusters), clusters)
 	}
+	if _, hasOrder := clusters["order-service"]; hasOrder {
+		t.Fatalf("fallback snapshot must not depend on order-service")
+	}
+	if _, hasDiff := clusters["diferencia-service"]; hasDiff {
+		t.Fatalf("fallback snapshot must not depend on diferencia-service")
+	}
+	if err := ValidateSnapshot(snap); err != nil {
+		t.Fatalf("baseline snapshot failed validation: %v", err)
+	}
+
+	// Deterministic version and structure across repeated calls
+	snap2, ver2, err := BuildSnapshotFromPolicies(nil)
+	if err != nil {
+		t.Fatalf("second baseline snapshot failed: %v", err)
+	}
+	if ver2 != ver || len(snap2.GetResources(resource.ClusterType)) != 0 {
+		t.Fatalf("expected deterministic baseline snapshot, got ver=%s vs %s", ver, ver2)
+	}
 
 	rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
 	if len(rc.VirtualHosts) != 1 || rc.VirtualHosts[0].Name != "shadowcast_baseline_vh" {
@@ -45,6 +63,9 @@ func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
 	direct := rc.VirtualHosts[0].Routes[0].GetDirectResponse()
 	if direct == nil || direct.Status != 503 {
 		t.Fatalf("expected 503 direct_response baseline route, got %+v", rc.VirtualHosts[0].Routes[0])
+	}
+	if rc.VirtualHosts[0].Routes[0].GetRoute() != nil {
+		t.Fatalf("baseline route must not forward to any upstream cluster")
 	}
 }
 
