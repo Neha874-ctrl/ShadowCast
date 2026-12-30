@@ -22,6 +22,36 @@ import (
 
 var log = ctrl.Log.WithName("xds-server")
 
+// SyncState describes the ACK/NACK status of a specific resource type for an Envoy node.
+type SyncState string
+
+const (
+	SyncStateUnknown SyncState = "UNKNOWN"
+	SyncStatePending SyncState = "PENDING"
+	SyncStateAcked   SyncState = "ACKED"
+	SyncStateNacked  SyncState = "NACKED"
+)
+
+// ResourceSyncStatus records per-(nodeID, typeURL) delivery, ACK, and NACK telemetry.
+type ResourceSyncStatus struct {
+	TypeURL         string
+	State           SyncState
+	SentVersion     string
+	AckedVersion    string
+	LastGoodVersion string
+	NackVersion     string
+	NackError       string
+	LastResponseAt  time.Time
+}
+
+// NodeSyncStatus summarizes xDS stream health and resource sync state for a single Envoy node.
+type NodeSyncStatus struct {
+	NodeID       string
+	Connected    bool
+	Resources    map[string]ResourceSyncStatus
+	LastUpdateAt time.Time
+}
+
 // StreamStats summarizes xDS stream connectivity and ACK/NACK state for diagnostics.
 type StreamStats struct {
 	ActiveStreams int
@@ -33,44 +63,91 @@ type StreamStats struct {
 	TotalAcks     int64
 	TotalNacks    int64
 	AckedVersions map[string]map[string]string // nodeID -> typeURL -> version
+	Nodes         map[string]NodeSyncStatus
 }
 
-// ConnectionTracker tracks Envoy xDS stream lifecycle, per-node ACKed versions, and NACK errors.
+// ConnectionTracker tracks Envoy xDS stream lifecycle, per-node per-type ACKed versions,
+// NACK details, last-known-good versions, and stale response rejection.
 type ConnectionTracker struct {
 	mu            sync.RWMutex
 	activeStreams map[int64]string
+	streamNodes   map[int64]string
+	nodes         map[string]*nodeTrackerState
 	lastNodeID    string
 	lastVersion   string
 	lastError     string
-	nodeErrors    map[string]string
-	ackedVersions map[string]map[string]string // nodeID -> typeURL -> version
 	lastUpdatedAt time.Time
 	totalRequests int64
 	totalAcks     int64
 	totalNacks    int64
 }
 
+type nodeTrackerState struct {
+	connectedStreams map[int64]struct{}
+	resources        map[string]*ResourceSyncStatus
+	lastUpdateAt     time.Time
+}
+
 // NewConnectionTracker creates an initialized ConnectionTracker.
 func NewConnectionTracker() *ConnectionTracker {
 	return &ConnectionTracker{
 		activeStreams: make(map[int64]string),
-		nodeErrors:    make(map[string]string),
-		ackedVersions: make(map[string]map[string]string),
+		streamNodes:   make(map[int64]string),
+		nodes:         make(map[string]*nodeTrackerState),
 	}
 }
 
-// Snapshot returns a point-in-time copy of stream statistics.
+func (c *ConnectionTracker) ensureNodeLocked(nodeID string) *nodeTrackerState {
+	ns, ok := c.nodes[nodeID]
+	if !ok {
+		ns = &nodeTrackerState{
+			connectedStreams: make(map[int64]struct{}),
+			resources:        make(map[string]*ResourceSyncStatus),
+		}
+		c.nodes[nodeID] = ns
+	}
+	return ns
+}
+
+func (c *ConnectionTracker) ensureResourceLocked(ns *nodeTrackerState, typeURL string) *ResourceSyncStatus {
+	rs, ok := ns.resources[typeURL]
+	if !ok {
+		rs = &ResourceSyncStatus{
+			TypeURL: typeURL,
+			State:   SyncStateUnknown,
+		}
+		ns.resources[typeURL] = rs
+	}
+	return rs
+}
+
+// Snapshot returns a point-in-time deep copy of stream and per-node statistics.
 func (c *ConnectionTracker) Snapshot() StreamStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	ackedCopy := make(map[string]map[string]string, len(c.ackedVersions))
-	for node, byType := range c.ackedVersions {
-		m := make(map[string]string, len(byType))
-		for t, v := range byType {
-			m[t] = v
+
+	ackedCopy := make(map[string]map[string]string, len(c.nodes))
+	nodesCopy := make(map[string]NodeSyncStatus, len(c.nodes))
+	for nodeID, ns := range c.nodes {
+		byType := make(map[string]string, len(ns.resources))
+		resCopy := make(map[string]ResourceSyncStatus, len(ns.resources))
+		for t, rs := range ns.resources {
+			if rs.AckedVersion != "" {
+				byType[t] = rs.AckedVersion
+			}
+			resCopy[t] = *rs
 		}
-		ackedCopy[node] = m
+		if len(byType) > 0 {
+			ackedCopy[nodeID] = byType
+		}
+		nodesCopy[nodeID] = NodeSyncStatus{
+			NodeID:       nodeID,
+			Connected:    len(ns.connectedStreams) > 0,
+			Resources:    resCopy,
+			LastUpdateAt: ns.lastUpdateAt,
+		}
 	}
+
 	return StreamStats{
 		ActiveStreams: len(c.activeStreams),
 		LastNodeID:    c.lastNodeID,
@@ -81,7 +158,28 @@ func (c *ConnectionTracker) Snapshot() StreamStats {
 		TotalAcks:     c.totalAcks,
 		TotalNacks:    c.totalNacks,
 		AckedVersions: ackedCopy,
+		Nodes:         nodesCopy,
 	}
+}
+
+// NodeStatus returns a deep copy of synchronization status for nodeID.
+func (c *ConnectionTracker) NodeStatus(nodeID string) (NodeSyncStatus, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns, ok := c.nodes[nodeID]
+	if !ok {
+		return NodeSyncStatus{NodeID: nodeID}, false
+	}
+	resCopy := make(map[string]ResourceSyncStatus, len(ns.resources))
+	for t, rs := range ns.resources {
+		resCopy[t] = *rs
+	}
+	return NodeSyncStatus{
+		NodeID:       nodeID,
+		Connected:    len(ns.connectedStreams) > 0,
+		Resources:    resCopy,
+		LastUpdateAt: ns.lastUpdateAt,
+	}, true
 }
 
 // HasActiveStream reports whether at least one xDS stream is currently open.
@@ -91,42 +189,79 @@ func (c *ConnectionTracker) HasActiveStream() bool {
 	return len(c.activeStreams) > 0
 }
 
-// HasAckedVersion reports whether nodeID has ACKed the given snapshot version
-// without a subsequent NACK error on CDS, RDS, or LDS (for any tracked resource type,
-// requiring ClusterType and ListenerType when multiple types are tracked).
+// HasAckedVersion reports whether nodeID has cleanly ACKed version for CDS and LDS
+// (and every other tracked resource type) with NO active NACK on any resource type.
 func (c *ConnectionTracker) HasAckedVersion(nodeID, version string) bool {
 	if version == "" {
 		return false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.nodeErrors[nodeID] != "" {
+	ns, ok := c.nodes[nodeID]
+	if !ok || len(ns.resources) == 0 {
 		return false
 	}
-	byType := c.ackedVersions[nodeID]
-	if len(byType) == 0 {
+	cds, hasCDS := ns.resources[resource.ClusterType]
+	lds, hasLDS := ns.resources[resource.ListenerType]
+	if !hasCDS || !hasLDS {
 		return false
 	}
-	// Require Cluster and Listener ACKs when present, and all tracked types must match version.
-	if _, hasCDS := byType[resource.ClusterType]; !hasCDS {
+	if cds.State != SyncStateAcked || cds.AckedVersion != version {
 		return false
 	}
-	if _, hasLDS := byType[resource.ListenerType]; !hasLDS {
+	if lds.State != SyncStateAcked || lds.AckedVersion != version {
 		return false
 	}
-	for _, v := range byType {
-		if v != version {
+	for _, rs := range ns.resources {
+		if rs.State == SyncStateNacked {
+			return false
+		}
+		if rs.State == SyncStateAcked && rs.AckedVersion != version {
+			return false
+		}
+		if rs.SentVersion != "" && rs.SentVersion != rs.AckedVersion {
 			return false
 		}
 	}
 	return true
 }
 
-// LastNackForNode returns the most recent NACK error message recorded for nodeID, if any.
+// LastNackForNode returns the most recent active NACK error message (with resource type)
+// recorded for nodeID. A subsequent ACK on a different resource type does NOT clear it.
 func (c *ConnectionTracker) LastNackForNode(nodeID string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.nodeErrors[nodeID]
+	ns, ok := c.nodes[nodeID]
+	if !ok {
+		return ""
+	}
+	for _, rs := range ns.resources {
+		if rs.State == SyncStateNacked && rs.NackError != "" {
+			return fmt.Sprintf("%s (type=%s version=%s)", rs.NackError, rs.TypeURL, rs.NackVersion)
+		}
+	}
+	return ""
+}
+
+// RecordPublishedVersion marks the expected latest snapshot version sent/published for nodeID
+// so out-of-order stale ACKs for older versions cannot falsely mark the node synchronized.
+func (c *ConnectionTracker) RecordPublishedVersion(nodeID, version string) {
+	if nodeID == "" || version == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ns := c.ensureNodeLocked(nodeID)
+	for _, typeURL := range []string{resource.ClusterType, resource.ListenerType} {
+		rs := c.ensureResourceLocked(ns, typeURL)
+		if rs.SentVersion != version {
+			rs.SentVersion = version
+			if rs.AckedVersion != version && rs.State != SyncStateNacked {
+				rs.State = SyncStatePending
+			}
+		}
+	}
+	ns.lastUpdateAt = time.Now().UTC()
 }
 
 func (c *ConnectionTracker) OnStreamOpen(_ context.Context, id int64, typeURL string) error {
@@ -141,12 +276,19 @@ func (c *ConnectionTracker) OnStreamOpen(_ context.Context, id int64, typeURL st
 func (c *ConnectionTracker) OnStreamClosed(id int64, node *core.Node) {
 	c.mu.Lock()
 	delete(c.activeStreams, id)
-	c.lastUpdatedAt = time.Now().UTC()
-	c.mu.Unlock()
-	nodeID := ""
-	if node != nil {
+	nodeID := c.streamNodes[id]
+	delete(c.streamNodes, id)
+	if node != nil && node.GetId() != "" {
 		nodeID = node.GetId()
 	}
+	if nodeID != "" {
+		if ns, ok := c.nodes[nodeID]; ok {
+			delete(ns.connectedStreams, id)
+			ns.lastUpdateAt = time.Now().UTC()
+		}
+	}
+	c.lastUpdatedAt = time.Now().UTC()
+	c.mu.Unlock()
 	log.V(1).Info("Closed xDS stream", "streamID", id, "nodeID", nodeID)
 }
 
@@ -159,7 +301,10 @@ func (c *ConnectionTracker) OnDeltaStreamClosed(id int64, node *core.Node) {
 }
 
 func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
+	now := time.Now().UTC()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.totalRequests++
 	nodeID := ""
 	if req.GetNode() != nil {
@@ -168,33 +313,74 @@ func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.Discove
 	}
 	typeURL := req.GetTypeUrl()
 	version := req.GetVersionInfo()
-	if req.GetErrorDetail() != nil {
-		c.totalNacks++
-		errMsg := req.GetErrorDetail().GetMessage()
-		c.lastError = errMsg
-		if nodeID != "" {
-			c.nodeErrors[nodeID] = errMsg
-		}
-		log.Info("Envoy rejected xDS update", "streamID", id, "nodeID", nodeID, "typeURL", typeURL, "error", errMsg)
-	} else if version != "" {
-		c.totalAcks++
-		c.lastVersion = version
-		if nodeID != "" {
-			if _, ok := c.ackedVersions[nodeID]; !ok {
-				c.ackedVersions[nodeID] = make(map[string]string)
+
+	if nodeID != "" {
+		ns := c.ensureNodeLocked(nodeID)
+		c.streamNodes[id] = nodeID
+		ns.connectedStreams[id] = struct{}{}
+		ns.lastUpdateAt = now
+
+		if req.GetErrorDetail() != nil {
+			rs := c.ensureResourceLocked(ns, typeURL)
+			c.totalNacks++
+			errMsg := req.GetErrorDetail().GetMessage()
+			c.lastError = errMsg
+			rs.State = SyncStateNacked
+			rs.NackError = errMsg
+			rs.NackVersion = version
+			rs.LastResponseAt = now
+			// Preserve rs.LastGoodVersion untouched so operators know the last accepted version.
+			log.Info("Envoy rejected xDS update",
+				"streamID", id, "nodeID", nodeID, "typeURL", typeURL,
+				"nackVersion", version, "lastGoodVersion", rs.LastGoodVersion, "error", errMsg)
+		} else if version != "" {
+			rs := c.ensureResourceLocked(ns, typeURL)
+			c.totalAcks++
+			c.lastVersion = version
+			rs.LastResponseAt = now
+			// Guard against stale ACKs: if a newer SentVersion is already tracked,
+			// do NOT overwrite State back to ACKED or clear a newer pending/NACKed state.
+			if rs.SentVersion != "" && version != rs.SentVersion {
+				rs.LastGoodVersion = version
+				log.V(1).Info("Ignored stale xDS ACK for older version",
+					"streamID", id, "nodeID", nodeID, "typeURL", typeURL,
+					"ackedVersion", version, "expectedVersion", rs.SentVersion)
+			} else {
+				rs.AckedVersion = version
+				rs.LastGoodVersion = version
+				rs.State = SyncStateAcked
+				// Clear NACK strictly for THIS resource type only.
+				rs.NackError = ""
+				rs.NackVersion = ""
+				log.V(1).Info("Envoy ACKed xDS update",
+					"streamID", id, "nodeID", nodeID, "typeURL", typeURL, "version", version)
 			}
-			c.ackedVersions[nodeID][typeURL] = version
-			delete(c.nodeErrors, nodeID)
 		}
-		log.V(1).Info("Envoy ACKed xDS update", "streamID", id, "nodeID", nodeID, "typeURL", typeURL, "version", version)
+	} else if req.GetErrorDetail() != nil {
+		c.totalNacks++
+		c.lastError = req.GetErrorDetail().GetMessage()
 	}
-	c.lastUpdatedAt = time.Now().UTC()
-	c.mu.Unlock()
+
+	c.lastUpdatedAt = now
 	return nil
 }
 
 func (c *ConnectionTracker) OnStreamResponse(_ context.Context, id int64, req *discoverygrpc.DiscoveryRequest, resp *discoverygrpc.DiscoveryResponse) {
-	log.V(1).Info("Sent xDS response", "streamID", id, "nodeID", req.GetNode().GetId(), "version", resp.GetVersionInfo(), "typeURL", resp.GetTypeUrl())
+	nodeID := req.GetNode().GetId()
+	typeURL := resp.GetTypeUrl()
+	version := resp.GetVersionInfo()
+	if nodeID != "" && typeURL != "" && version != "" {
+		c.mu.Lock()
+		ns := c.ensureNodeLocked(nodeID)
+		rs := c.ensureResourceLocked(ns, typeURL)
+		rs.SentVersion = version
+		if rs.AckedVersion != version && rs.State != SyncStateNacked {
+			rs.State = SyncStatePending
+		}
+		ns.lastUpdateAt = time.Now().UTC()
+		c.mu.Unlock()
+	}
+	log.V(1).Info("Sent xDS response", "streamID", id, "nodeID", nodeID, "version", version, "typeURL", typeURL)
 }
 
 func (c *ConnectionTracker) OnStreamDeltaRequest(_ int64, _ *discoverygrpc.DeltaDiscoveryRequest) error {

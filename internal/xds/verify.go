@@ -29,9 +29,23 @@ type configDumpPayload struct {
 	Configs []map[string]any `json:"configs"`
 }
 
+// ExpectedRuntimeState specifies expected dynamic clusters, mirror rules, and optional
+// version/stale-cluster assertions when inspecting Envoy's /config_dump.
+type ExpectedRuntimeState struct {
+	Rules              []ExpectedMirrorRule
+	ExpectedVersion    string
+	DisallowedClusters []string
+}
+
 // VerifyEnvoyConfig inspects Envoy's /config_dump admin endpoint and verifies that
 // dynamic clusters and active request_mirror_policies match the expected rules.
 func VerifyEnvoyConfig(ctx context.Context, adminURL string, rules []ExpectedMirrorRule) (*RuntimeConfigVerification, error) {
+	return VerifyEnvoyRuntimeState(ctx, adminURL, ExpectedRuntimeState{Rules: rules})
+}
+
+// VerifyEnvoyRuntimeState inspects Envoy's /config_dump and verifies mirror rules,
+// optional exact snapshot version, and absence of deleted/stale dynamic clusters.
+func VerifyEnvoyRuntimeState(ctx context.Context, adminURL string, expected ExpectedRuntimeState) (*RuntimeConfigVerification, error) {
 	endpointURL := strings.TrimRight(adminURL, "/") + "/config_dump?include_eds=false"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpointURL, nil)
 	if err != nil {
@@ -56,7 +70,24 @@ func VerifyEnvoyConfig(ctx context.Context, adminURL string, rules []ExpectedMir
 		return nil, fmt.Errorf("failed to read Envoy config_dump body: %w", err)
 	}
 
-	return ParseAndVerifyConfigDump(body, rules)
+	res, err := ParseAndVerifyConfigDump(body, expected.Rules)
+	if err != nil {
+		return res, err
+	}
+	if expected.ExpectedVersion != "" {
+		if res.ClusterVersion != expected.ExpectedVersion {
+			return res, fmt.Errorf("Envoy cluster version %q does not match expected %q", res.ClusterVersion, expected.ExpectedVersion)
+		}
+		if res.RouteVersion != expected.ExpectedVersion {
+			return res, fmt.Errorf("Envoy listener/route version %q does not match expected %q", res.RouteVersion, expected.ExpectedVersion)
+		}
+	}
+	for _, stale := range expected.DisallowedClusters {
+		if res.MatchedClusters[stale] {
+			return res, fmt.Errorf("deleted/stale cluster %q is still active in Envoy config_dump", stale)
+		}
+	}
+	return res, nil
 }
 
 // ParseAndVerifyConfigDump validates an Envoy /config_dump JSON payload against expected mirror rules.

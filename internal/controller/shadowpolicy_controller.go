@@ -146,6 +146,9 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				return ctrl.Result{RequeueAfter: 3 * time.Second}, err
 			}
 			snapshotUpdated = true
+			if r.Tracker != nil {
+				r.Tracker.RecordPublishedVersion(TargetNodeID, version)
+			}
 			shadowmetrics.XDSSnapshotUpdates.Inc()
 			logger.Info("Published unified Envoy xDS snapshot",
 				"nodeID", TargetNodeID,
@@ -202,7 +205,17 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Distinguish (1) snapshot generated, (2) snapshot published to SnapshotCache,
-	// and (3) Envoy actually ACKed (gRPC stream) or applied (/config_dump) the configuration.
+	// (3) Envoy actually ACKed/NACKed the version on the xDS stream, and
+	// (4) supplementary Envoy Admin API /config_dump verification.
+	// Use resolved cluster names so cross-namespace collisions verify accurately.
+	resolvedClusters := xds.ResolvePolicyClusters(acceptedPolicies)
+	srcCluster := currentPolicy.Spec.SourceService
+	tgtCluster := currentPolicy.Spec.TargetService
+	if rc, ok := resolvedClusters[currentKey]; ok {
+		srcCluster = rc.SourceCluster
+		tgtCluster = rc.TargetCluster
+	}
+
 	envoyCond := newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionUnknown,
 		"AwaitingVerification", fmt.Sprintf("Snapshot %s published to cache; awaiting Envoy ACK or /config_dump verification", version))
 	requeueAfter := time.Duration(0)
@@ -210,29 +223,8 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	readyReason := "ConfigurationPublished"
 	readyMsg := fmt.Sprintf("Published xDS snapshot %s (%d accepted policies)", version, len(acceptedPolicies))
 
-	if r.EnvoyAdminURL != "" {
-		rules := []xds.ExpectedMirrorRule{{
-			SourceCluster:    currentPolicy.Spec.SourceService,
-			TargetCluster:    currentPolicy.Spec.TargetService,
-			MirrorPercentage: currentPolicy.Spec.MirrorPercentage,
-		}}
-		if _, verifyErr := xds.VerifyEnvoyConfig(ctx, r.EnvoyAdminURL, rules); verifyErr != nil {
-			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
-				"VerificationFailed", verifyErr.Error())
-			readyStatus = metav1.ConditionFalse
-			readyReason = "EnvoySyncPending"
-			readyMsg = verifyErr.Error()
-			requeueAfter = 2 * time.Second
-			logger.Info("Waiting for Envoy to apply updated xDS config",
-				"name", currentPolicy.Name, "version", version, "error", verifyErr.Error())
-		} else {
-			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionTrue,
-				"ConfigDumpVerified", fmt.Sprintf("Verified mirror rule %s -> %s at %d%% in Envoy /config_dump",
-					currentPolicy.Spec.SourceService, currentPolicy.Spec.TargetService, currentPolicy.Spec.MirrorPercentage))
-			readyReason = "EnvoyVerified"
-			readyMsg = fmt.Sprintf("Envoy verified snapshot %s", version)
-		}
-	} else if r.Tracker != nil {
+	// A confirmed xDS NACK MUST ALWAYS mark EnvoySynced=False even if /config_dump still shows old config.
+	if r.Tracker != nil {
 		if nack := r.Tracker.LastNackForNode(TargetNodeID); nack != "" {
 			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
 				"EnvoyNack", nack)
@@ -252,6 +244,37 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			readyReason = "PendingEnvoyAck"
 			readyMsg = fmt.Sprintf("Snapshot %s published; awaiting Envoy ACK", version)
 			requeueAfter = 2 * time.Second
+		}
+	}
+
+	if r.EnvoyAdminURL != "" && readyReason != "EnvoyNack" {
+		rules := []xds.ExpectedMirrorRule{{
+			SourceCluster:    srcCluster,
+			TargetCluster:    tgtCluster,
+			MirrorPercentage: currentPolicy.Spec.MirrorPercentage,
+		}}
+		if res, verifyErr := xds.VerifyEnvoyConfig(ctx, r.EnvoyAdminURL, rules); verifyErr != nil {
+			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
+				"VerificationFailed", verifyErr.Error())
+			readyStatus = metav1.ConditionFalse
+			readyReason = "EnvoySyncPending"
+			readyMsg = verifyErr.Error()
+			requeueAfter = 2 * time.Second
+			logger.Info("Waiting for Envoy to apply updated xDS config",
+				"name", currentPolicy.Name, "version", version, "error", verifyErr.Error())
+		} else if readyReason == "PendingEnvoyAck" && res.ClusterVersion != version && res.RouteVersion != version {
+			// Do not let a stale /config_dump from an earlier version override PendingAck.
+			logger.Info("Envoy /config_dump matched rule but version is still stale",
+				"name", currentPolicy.Name, "expectedVersion", version,
+				"clusterVersion", res.ClusterVersion, "routeVersion", res.RouteVersion)
+		} else {
+			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionTrue,
+				"ConfigDumpVerified", fmt.Sprintf("Verified mirror rule %s -> %s at %d%% in Envoy /config_dump",
+					srcCluster, tgtCluster, currentPolicy.Spec.MirrorPercentage))
+			readyStatus = metav1.ConditionTrue
+			readyReason = "EnvoyVerified"
+			readyMsg = fmt.Sprintf("Envoy verified snapshot %s", version)
+			requeueAfter = 0
 		}
 	}
 

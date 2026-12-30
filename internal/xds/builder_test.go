@@ -278,6 +278,36 @@ func TestPartitionValidAndConflictingPolicies(t *testing.T) {
 	if _, ok := conflictMap["default/b-conflict"]; !ok {
 		t.Errorf("expected b-conflict flagged in conflictMap")
 	}
+
+	// Header-matched duplicates with identical normalized header signature must conflict
+	hdr1 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "h1", Namespace: "default"},
+		Spec: trafficv1alpha1.ShadowPolicySpec{
+			SourceService: "pay", TargetService: "pay-shadow", MirrorPercentage: 10,
+			Headers: []trafficv1alpha1.HeaderMatch{{Name: "X-Canary", Exact: "true"}, {Name: "X-Env", Value: "prod"}},
+		},
+	}
+	hdrDup := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "h2-dup", Namespace: "default"},
+		Spec: trafficv1alpha1.ShadowPolicySpec{
+			SourceService: "pay", TargetService: "pay-shadow", MirrorPercentage: 50,
+			Headers: []trafficv1alpha1.HeaderMatch{{Name: "x-env", Value: "prod"}, {Name: "x-canary", Exact: "true"}},
+		},
+	}
+	hdrDiff := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "h3-diff", Namespace: "default"},
+		Spec: trafficv1alpha1.ShadowPolicySpec{
+			SourceService: "pay", TargetService: "pay-shadow", MirrorPercentage: 30,
+			Headers: []trafficv1alpha1.HeaderMatch{{Name: "X-Canary", Exact: "beta"}},
+		},
+	}
+	hdrAccepted, _, hdrConflicts := PartitionValidAndConflictingPolicies([]*trafficv1alpha1.ShadowPolicy{hdr1, hdrDup, hdrDiff})
+	if len(hdrAccepted) != 2 {
+		t.Fatalf("expected 2 accepted header policies (h1, h3-diff), got %d", len(hdrAccepted))
+	}
+	if _, ok := hdrConflicts["default/h2-dup"]; !ok {
+		t.Errorf("expected h2-dup flagged in hdrConflicts")
+	}
 }
 
 func TestBuildMultiPolicySnapshot_DynamicMirrorPercentageProgression(t *testing.T) {
@@ -414,41 +444,106 @@ func TestVerifyEnvoyConfig_MatchesAndDetectsDrift(t *testing.T) {
 	}); err == nil {
 		t.Errorf("expected mismatch error when expecting 50%% but Envoy has 25%%")
 	}
+
+	// Verify exact version and stale/deleted cluster rejection
+	if _, err := VerifyEnvoyRuntimeState(context.Background(), srv.URL, ExpectedRuntimeState{
+		Rules:           []ExpectedMirrorRule{{SourceCluster: "order-service", TargetCluster: "shadow-service", MirrorPercentage: 25}},
+		ExpectedVersion: "v-abc",
+	}); err != nil {
+		t.Fatalf("expected VerifyEnvoyRuntimeState to match v-abc, got %v", err)
+	}
+	if _, err := VerifyEnvoyRuntimeState(context.Background(), srv.URL, ExpectedRuntimeState{
+		Rules:           []ExpectedMirrorRule{{SourceCluster: "order-service", TargetCluster: "shadow-service", MirrorPercentage: 25}},
+		ExpectedVersion: "v-newer",
+	}); err == nil {
+		t.Errorf("expected version mismatch error for v-newer vs v-abc")
+	}
+	if _, err := VerifyEnvoyRuntimeState(context.Background(), srv.URL, ExpectedRuntimeState{
+		DisallowedClusters: []string{"shadow-service"},
+	}); err == nil {
+		t.Errorf("expected stale cluster error when shadow-service is still present")
+	}
 }
 
 func TestConnectionTracker_AckAndNackPerNodeAndType(t *testing.T) {
 	tr := NewConnectionTracker()
 	_ = tr.OnStreamOpen(context.Background(), 1, resource.ClusterType)
+	tr.RecordPublishedVersion("envoy-a", "v-2")
+	tr.RecordPublishedVersion("envoy-b", "v-2")
+
+	// Stale ACK for v-1 arriving after v-2 was published MUST NOT mark envoy-a synced
 	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
-		Node:        &core.Node{Id: "shadowcast-envoy"},
+		Node:        &core.Node{Id: "envoy-a"},
 		TypeUrl:     resource.ClusterType,
 		VersionInfo: "v-1",
 	})
-	if tr.HasAckedVersion("shadowcast-envoy", "v-1") {
-		t.Fatalf("must not report ACKed before ListenerType is also ACKed")
-	}
 	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
-		Node:        &core.Node{Id: "shadowcast-envoy"},
+		Node:        &core.Node{Id: "envoy-a"},
 		TypeUrl:     resource.ListenerType,
 		VersionInfo: "v-1",
 	})
-	if !tr.HasAckedVersion("shadowcast-envoy", "v-1") {
-		t.Fatalf("expected HasAckedVersion=true after CDS+LDS ACK")
+	if tr.HasAckedVersion("envoy-a", "v-1") || tr.HasAckedVersion("envoy-a", "v-2") {
+		t.Fatalf("stale v-1 ACK must not mark envoy-a synced")
+	}
+	stA, _ := tr.NodeStatus("envoy-a")
+	if stA.Resources[resource.ClusterType].LastGoodVersion != "v-1" {
+		t.Fatalf("expected LastGoodVersion=v-1 preserved, got %+v", stA.Resources[resource.ClusterType])
 	}
 
-	// NACK clears ACK confidence until a clean ACK arrives
+	// Valid CDS+LDS ACK for v-2 marks envoy-a synced while envoy-b stays pending (isolated per node)
 	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
-		Node:        &core.Node{Id: "shadowcast-envoy"},
-		TypeUrl:     resource.RouteType,
-		ErrorDetail: &status.Status{Message: "bad route"},
+		Node:        &core.Node{Id: "envoy-a"},
+		TypeUrl:     resource.ClusterType,
+		VersionInfo: "v-2",
 	})
-	if tr.HasAckedVersion("shadowcast-envoy", "v-1") || tr.LastNackForNode("shadowcast-envoy") != "bad route" {
-		t.Fatalf("expected NACK recorded and HasAckedVersion=false")
+	if tr.HasAckedVersion("envoy-a", "v-2") {
+		t.Fatalf("must not report ACKed before ListenerType is also ACKed")
+	}
+	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
+		Node:        &core.Node{Id: "envoy-a"},
+		TypeUrl:     resource.ListenerType,
+		VersionInfo: "v-2",
+	})
+	if !tr.HasAckedVersion("envoy-a", "v-2") {
+		t.Fatalf("expected HasAckedVersion=true for envoy-a after CDS+LDS ACK")
+	}
+	if tr.HasAckedVersion("envoy-b", "v-2") {
+		t.Fatalf("envoy-b must remain unsynced independently of envoy-a")
 	}
 
-	tr.OnStreamClosed(1, &core.Node{Id: "shadowcast-envoy"})
-	if tr.HasActiveStream() {
-		t.Fatalf("expected no active streams after close")
+	// NACK on LDS must NOT be wiped by a subsequent ACK on CDS!
+	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
+		Node:        &core.Node{Id: "envoy-a"},
+		TypeUrl:     resource.ListenerType,
+		VersionInfo: "v-2",
+		ErrorDetail: &status.Status{Message: "bad listener"},
+	})
+	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
+		Node:        &core.Node{Id: "envoy-a"},
+		TypeUrl:     resource.ClusterType,
+		VersionInfo: "v-2",
+	})
+	if tr.HasAckedVersion("envoy-a", "v-2") {
+		t.Fatalf("unrelated CDS ACK must NOT clear LDS NACK")
+	}
+	if nack := tr.LastNackForNode("envoy-a"); nack == "" {
+		t.Fatalf("expected LDS NACK still visible after unrelated CDS ACK")
+	}
+
+	// Subsequent clean LDS ACK clears the LDS NACK and preserves LastGoodVersion
+	_ = tr.OnStreamRequest(1, &discoverygrpc.DiscoveryRequest{
+		Node:        &core.Node{Id: "envoy-a"},
+		TypeUrl:     resource.ListenerType,
+		VersionInfo: "v-2",
+	})
+	if !tr.HasAckedVersion("envoy-a", "v-2") || tr.LastNackForNode("envoy-a") != "" {
+		t.Fatalf("expected LDS ACK to clear NACK and restore synced state")
+	}
+
+	tr.OnStreamClosed(1, &core.Node{Id: "envoy-a"})
+	stA, _ = tr.NodeStatus("envoy-a")
+	if stA.Connected || tr.HasActiveStream() {
+		t.Fatalf("expected envoy-a disconnected after stream close")
 	}
 }
 

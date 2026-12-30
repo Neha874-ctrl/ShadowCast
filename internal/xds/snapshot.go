@@ -126,13 +126,16 @@ func PartitionValidAndConflictingPolicies(policies []*trafficv1alpha1.ShadowPoli
 		return sorted[i].Namespace+"/"+sorted[i].Name < sorted[j].Namespace+"/"+sorted[j].Name
 	})
 
-	// Detect duplicate catch-all policies sharing (namespace, sourceService, targetService).
-	type pairKey struct {
+	// Detect duplicate policies sharing (namespace, sourceService, targetService, normalizedHeaders).
+	// Policies with the same source and DIFFERENT targets remain valid and are aggregated on the route.
+	// Header-matched policies with identical header signatures for the same source/target conflict.
+	type policySigKey struct {
 		namespace string
 		source    string
 		target    string
+		headers   string
 	}
-	seenCatchAll := make(map[pairKey]string)
+	seenPolicies := make(map[policySigKey]string)
 
 	for _, p := range sorted {
 		key := p.Namespace + "/" + p.Name
@@ -140,24 +143,43 @@ func PartitionValidAndConflictingPolicies(policies []*trafficv1alpha1.ShadowPoli
 			invalid[key] = err
 			continue
 		}
-		if len(p.Spec.Headers) == 0 {
-			pk := pairKey{
-				namespace: p.Namespace,
-				source:    p.Spec.SourceService,
-				target:    p.Spec.TargetService,
-			}
-			if owner, exists := seenCatchAll[pk]; exists {
-				conflicts[key] = fmt.Errorf(
-					"conflicts with existing policy %s for %s -> %s in namespace %s",
-					owner, p.Spec.SourceService, p.Spec.TargetService, p.Namespace,
-				)
-				continue
-			}
-			seenCatchAll[pk] = key
+		pk := policySigKey{
+			namespace: p.Namespace,
+			source:    p.Spec.SourceService,
+			target:    p.Spec.TargetService,
+			headers:   normalizedHeaderSignature(p.Spec.Headers),
 		}
+		if owner, exists := seenPolicies[pk]; exists {
+			scope := "catch-all"
+			if pk.headers != "" {
+				scope = fmt.Sprintf("headers[%s]", pk.headers)
+			}
+			conflicts[key] = fmt.Errorf(
+				"conflicts with existing policy %s for %s -> %s (%s) in namespace %s",
+				owner, p.Spec.SourceService, p.Spec.TargetService, scope, p.Namespace,
+			)
+			continue
+		}
+		seenPolicies[pk] = key
 		accepted = append(accepted, p)
 	}
 	return accepted, invalid, conflicts
+}
+
+func normalizedHeaderSignature(headers []trafficv1alpha1.HeaderMatch) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(headers))
+	for _, h := range headers {
+		val := h.Value
+		if h.Exact != "" {
+			val = h.Exact
+		}
+		parts = append(parts, strings.ToLower(strings.TrimSpace(h.Name))+"="+val)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "&")
 }
 
 // PolicyClusterNames holds the collision-free Envoy cluster names assigned to a ShadowPolicy.
