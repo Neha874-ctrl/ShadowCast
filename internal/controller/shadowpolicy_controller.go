@@ -15,7 +15,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
 	shadowmetrics "github.com/neha874-ctrl/shadowcast/internal/metrics"
@@ -30,6 +33,7 @@ const (
 	ConditionReconciled             = "Reconciled"
 	ConditionConfigurationPublished = "ConfigurationPublished"
 	ConditionEnvoySynced            = "EnvoySynced"
+	ConditionSessionAttribution     = "SessionAttribution"
 )
 
 // ShadowPolicyReconciler reconciles ALL ShadowPolicy objects into one unified Envoy xDS snapshot.
@@ -111,7 +115,7 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		logger.Error(buildErr, "Failed to build multi-policy xDS snapshot")
 		shadowmetrics.ReconcileTotal.WithLabelValues("error").Inc()
 		if !isDeleted {
-			_ = r.setPolicyStatus(ctx, &currentPolicy, false, []metav1.Condition{
+			_ = r.setPolicyStatus(ctx, &currentPolicy, false, "", "", false, []metav1.Condition{
 				newCondition(&currentPolicy, ConditionValid, metav1.ConditionTrue, "SpecValid", "ShadowPolicy spec is valid"),
 				newCondition(&currentPolicy, ConditionConfigurationPublished, metav1.ConditionFalse, "SnapshotBuildFailed", buildErr.Error()),
 				newCondition(&currentPolicy, ConditionReconciled, metav1.ConditionFalse, "SnapshotBuildFailed", buildErr.Error()),
@@ -134,7 +138,7 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				logger.Error(err, "Failed to publish xDS snapshot to SnapshotCache", "nodeID", TargetNodeID)
 				shadowmetrics.ReconcileTotal.WithLabelValues("error").Inc()
 				if !isDeleted {
-					_ = r.setPolicyStatus(ctx, &currentPolicy, false, []metav1.Condition{
+					_ = r.setPolicyStatus(ctx, &currentPolicy, false, "", "", false, []metav1.Condition{
 						newCondition(&currentPolicy, ConditionValid, metav1.ConditionTrue, "SpecValid", "ShadowPolicy spec is valid"),
 						newCondition(&currentPolicy, ConditionConfigurationPublished, metav1.ConditionFalse, "SnapshotPushFailed", err.Error()),
 						newCondition(&currentPolicy, ConditionReconciled, metav1.ConditionFalse, "SnapshotPushFailed", err.Error()),
@@ -170,7 +174,7 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	currentKey := currentPolicy.Namespace + "/" + currentPolicy.Name
 	if specErr, bad := invalidMap[currentKey]; bad {
 		shadowmetrics.ReconcileTotal.WithLabelValues("error").Inc()
-		if err := r.setPolicyStatus(ctx, &currentPolicy, false, []metav1.Condition{
+		if err := r.setPolicyStatus(ctx, &currentPolicy, false, "", "", false, []metav1.Condition{
 			newCondition(&currentPolicy, ConditionValid, metav1.ConditionFalse, "InvalidSpec", specErr.Error()),
 			newCondition(&currentPolicy, ConditionConfigurationPublished, metav1.ConditionFalse, "SkippedInvalidSpec", "Policy excluded from Envoy snapshot"),
 			newCondition(&currentPolicy, ConditionReconciled, metav1.ConditionFalse, "InvalidSpec", specErr.Error()),
@@ -188,7 +192,7 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if conflictErr, conflicted := conflictMap[currentKey]; conflicted {
 		shadowmetrics.ReconcileTotal.WithLabelValues("error").Inc()
-		if err := r.setPolicyStatus(ctx, &currentPolicy, false, []metav1.Condition{
+		if err := r.setPolicyStatus(ctx, &currentPolicy, false, "", "", false, []metav1.Condition{
 			newCondition(&currentPolicy, ConditionValid, metav1.ConditionFalse, "PolicyConflict", conflictErr.Error()),
 			newCondition(&currentPolicy, ConditionConfigurationPublished, metav1.ConditionFalse, "SkippedConflictingPolicy", "Conflicting policy excluded to preserve existing active policy"),
 			newCondition(&currentPolicy, ConditionReconciled, metav1.ConditionFalse, "PolicyConflict", conflictErr.Error()),
@@ -206,13 +210,20 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Distinguish (1) snapshot generated, (2) snapshot published to SnapshotCache,
 	// (3) Envoy actually ACKed/NACKed the version on the xDS stream, and
 	// (4) supplementary Envoy Admin API /config_dump verification.
-	// Use resolved cluster names so cross-namespace collisions verify accurately.
+	// Use resolved cluster names so cross-namespace and shared-target collisions verify accurately.
 	resolvedClusters := xds.ResolvePolicyClusters(acceptedPolicies)
 	srcCluster := currentPolicy.Spec.SourceService
 	tgtCluster := currentPolicy.Spec.TargetService
+	isMergedCatchAll := false
 	if rc, ok := resolvedClusters[currentKey]; ok {
 		srcCluster = rc.SourceCluster
 		tgtCluster = rc.TargetCluster
+		isMergedCatchAll = rc.MergedCatchAllRoute
+	}
+	statusShadowCluster := tgtCluster
+	if currentPolicy.Spec.MirrorPercentage == 0 {
+		// Mirror cluster is omitted from Envoy when mirrorPercentage=0.
+		statusShadowCluster = ""
 	}
 
 	envoyCond := newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionUnknown,
@@ -224,6 +235,7 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// A confirmed xDS NACK MUST ALWAYS mark EnvoySynced=False even if /config_dump still shows old config.
 	if r.Tracker != nil {
+		nodeConnected := r.Tracker.IsNodeConnected(TargetNodeID)
 		if nack := r.Tracker.LastNackForNode(TargetNodeID); nack != "" {
 			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
 				"EnvoyNack", nack)
@@ -236,7 +248,14 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				"StreamAcked", fmt.Sprintf("Envoy node %s ACKed snapshot %s", TargetNodeID, version))
 			readyReason = "EnvoyAcked"
 			readyMsg = fmt.Sprintf("Envoy ACKed snapshot %s", version)
-		} else if r.Tracker.HasActiveStream() {
+		} else if !nodeConnected && r.Tracker.HasNodeEverConnected(TargetNodeID) {
+			// Envoy previously connected and later dropped: never report stale StreamAcked!
+			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
+				"EnvoyDisconnected", fmt.Sprintf("Envoy node %s disconnected; awaiting reconnect for snapshot %s", TargetNodeID, version))
+			readyStatus = metav1.ConditionFalse
+			readyReason = "EnvoyDisconnected"
+			readyMsg = fmt.Sprintf("Envoy node %s disconnected", TargetNodeID)
+		} else if nodeConnected || r.Tracker.HasActiveStream() {
 			envoyCond = newCondition(&currentPolicy, ConditionEnvoySynced, metav1.ConditionFalse,
 				"PendingAck", fmt.Sprintf("Waiting for Envoy node %s to ACK snapshot %s", TargetNodeID, version))
 			readyStatus = metav1.ConditionFalse
@@ -277,6 +296,17 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	attrCond := newCondition(&currentPolicy, ConditionSessionAttribution, metav1.ConditionTrue,
+		"ClusterAndHeaderIsolated", fmt.Sprintf("Attributed via Envoy cluster %q and route header X-Shadow-Session-ID", statusShadowCluster))
+	if currentPolicy.Spec.MirrorPercentage == 0 {
+		attrCond = newCondition(&currentPolicy, ConditionSessionAttribution, metav1.ConditionTrue,
+			"MirroringDisabled", "mirrorPercentage is 0; no shadow cluster is active")
+	} else if isMergedCatchAll {
+		attrCond = newCondition(&currentPolicy, ConditionSessionAttribution, metav1.ConditionTrue,
+			"MergedCatchAllClusterIsolated",
+			fmt.Sprintf("Shared catch-all route omits X-Shadow-Session-ID; attributed via dedicated Envoy cluster %q", statusShadowCluster))
+	}
+
 	isActive := currentPolicy.Spec.MirrorPercentage > 0 && readyStatus == metav1.ConditionTrue
 	conditions := []metav1.Condition{
 		newCondition(&currentPolicy, ConditionValid, metav1.ConditionTrue, "SpecValid", "ShadowPolicy spec is valid"),
@@ -285,10 +315,11 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		newCondition(&currentPolicy, ConditionReconciled, metav1.ConditionTrue, "Reconciled",
 			fmt.Sprintf("Reconciled policy into snapshot %s", version)),
 		envoyCond,
+		attrCond,
 		newCondition(&currentPolicy, ConditionReady, readyStatus, readyReason, readyMsg),
 	}
 
-	if err := r.setPolicyStatus(ctx, &currentPolicy, isActive, conditions); err != nil {
+	if err := r.setPolicyStatus(ctx, &currentPolicy, isActive, srcCluster, statusShadowCluster, isMergedCatchAll, conditions); err != nil {
 		if errors.IsConflict(err) {
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -308,10 +339,19 @@ func (r *ShadowPolicyReconciler) setPolicyStatus(
 	ctx context.Context,
 	policy *trafficv1alpha1.ShadowPolicy,
 	active bool,
+	resolvedSourceCluster string,
+	resolvedShadowCluster string,
+	mergedCatchAll bool,
 	conditions []metav1.Condition,
 ) error {
-	changed := policy.Status.Active != active
+	changed := policy.Status.Active != active ||
+		policy.Status.ResolvedSourceCluster != resolvedSourceCluster ||
+		policy.Status.ResolvedShadowCluster != resolvedShadowCluster ||
+		policy.Status.MergedCatchAllRoute != mergedCatchAll
 	policy.Status.Active = active
+	policy.Status.ResolvedSourceCluster = resolvedSourceCluster
+	policy.Status.ResolvedShadowCluster = resolvedShadowCluster
+	policy.Status.MergedCatchAllRoute = mergedCatchAll
 	for _, cond := range conditions {
 		existing := meta.FindStatusCondition(policy.Status.Conditions, cond.Type)
 		if existing == nil ||
@@ -356,7 +396,7 @@ func (r *ShadowPolicyReconciler) SyncMirroredCounts(ctx context.Context) error {
 
 	counts, err := r.MetricsFetcher.FetchClusterMirroredCounts(ctx)
 	if err != nil {
-		logger.Error(err, "Failed to fetch Envoy mirrored request counts; preserving existing status values")
+		logger.Info("Could not fetch Envoy mirrored request counts; preserving existing status values", "error", err.Error())
 		return err
 	}
 
@@ -434,33 +474,115 @@ func (s *MirrorStatsSyncer) NeedLeaderElection() bool {
 	return true
 }
 
-// Start runs the periodic mirror-counter sync loop until ctx is canceled.
+// Start runs the periodic mirror-counter sync loop with exponential backoff on
+// transient Prometheus outages until ctx is canceled.
 func (s *MirrorStatsSyncer) Start(ctx context.Context) error {
-	interval := s.Interval
-	if interval <= 0 {
-		interval = 15 * time.Second
+	baseInterval := s.Interval
+	if baseInterval <= 0 {
+		baseInterval = 15 * time.Second
+	}
+	maxBackoff := 2 * time.Minute
+	if maxBackoff < baseInterval {
+		maxBackoff = baseInterval
 	}
 	logger := logf.FromContext(ctx).WithName("mirror-stats-syncer")
-	logger.Info("Starting mirrored request counter syncer", "interval", interval.String())
+	logger.Info("Starting mirrored request counter syncer", "interval", baseInterval.String(), "maxBackoff", maxBackoff.String())
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	delay := baseInterval
+	consecutiveErrors := 0
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("Stopping mirrored request counter syncer")
 			return nil
-		case <-ticker.C:
-			_ = s.Reconciler.SyncMirroredCounts(ctx)
+		case <-timer.C:
+			if err := s.Reconciler.SyncMirroredCounts(ctx); err != nil {
+				consecutiveErrors++
+				delay = min(baseInterval*time.Duration(1<<min(consecutiveErrors, 4)), maxBackoff)
+				logger.Info("Mirror stats sync failed; backing off retry",
+					"consecutiveErrors", consecutiveErrors,
+					"nextRetry", delay.String(),
+					"error", err.Error())
+			} else {
+				if consecutiveErrors > 0 {
+					logger.Info("Mirror stats sync recovered", "previousConsecutiveErrors", consecutiveErrors)
+				}
+				consecutiveErrors = 0
+				delay = baseInterval
+			}
+			timer.Reset(delay)
 		}
 	}
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// XDSEventBridge translates asynchronous xDS ACK/NACK/connect/disconnect events into
+// controller-runtime GenericEvents so ShadowPolicy statuses converge immediately without polling.
+type XDSEventBridge struct {
+	Client   client.Client
+	Tracker  *xds.ConnectionTracker
+	EventCh  chan event.GenericEvent
+	notifyCh chan struct{}
+}
+
+// NewXDSEventBridge creates a non-blocking, coalescing bridge for tracker events.
+func NewXDSEventBridge(cl client.Client, tracker *xds.ConnectionTracker) *XDSEventBridge {
+	b := &XDSEventBridge{
+		Client:   cl,
+		Tracker:  tracker,
+		EventCh:  make(chan event.GenericEvent, 64),
+		notifyCh: make(chan struct{}, 1),
+	}
+	if tracker != nil {
+		tracker.SetOnChange(func(_ string) {
+			select {
+			case b.notifyCh <- struct{}{}:
+			default:
+			}
+		})
+	}
+	return b
+}
+
+// Start drains coalesced tracker notifications and enqueues all ShadowPolicy CRs for reconciliation.
+func (b *XDSEventBridge) Start(ctx context.Context) error {
+	logger := logf.FromContext(ctx).WithName("xds-event-bridge")
+	logger.Info("Starting xDS ACK event bridge")
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("Stopping xDS ACK event bridge")
+			return nil
+		case <-b.notifyCh:
+			var list trafficv1alpha1.ShadowPolicyList
+			if err := b.Client.List(ctx, &list); err != nil {
+				logger.Info("Failed to list ShadowPolicies for xDS event enqueue", "error", err.Error())
+				continue
+			}
+			for i := range list.Items {
+				p := list.Items[i].DeepCopy()
+				select {
+				case b.EventCh <- event.GenericEvent{Object: p}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+// SetupWithManager sets up the controller with the Manager and optional ACK event source.
 func (r *ShadowPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&trafficv1alpha1.ShadowPolicy{}).
-		Named("shadowpolicy").
-		Complete(r)
+		Named("shadowpolicy")
+	if r.Tracker != nil {
+		bridge := NewXDSEventBridge(mgr.GetClient(), r.Tracker)
+		if err := mgr.Add(bridge); err != nil {
+			return err
+		}
+		bldr = bldr.WatchesRawSource(source.Channel(bridge.EventCh, &handler.EnqueueRequestForObject{}))
+	}
+	return bldr.Complete(r)
 }

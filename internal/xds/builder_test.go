@@ -588,6 +588,9 @@ func TestConnectionTracker_AckAndNackPerNodeAndType(t *testing.T) {
 	}
 
 	tr.OnStreamClosed(1, &core.Node{Id: "envoy-a"})
+	if tr.HasAckedVersion("envoy-a", "v-2") {
+		t.Fatalf("disconnected envoy-a must not report HasAckedVersion=true")
+	}
 	stA, _ = tr.NodeStatus("envoy-a")
 	if stA.Connected || tr.HasActiveStream() {
 		t.Fatalf("expected envoy-a disconnected after stream close")

@@ -576,6 +576,163 @@ var _ = Describe("ShadowPolicy Controller", func() {
 			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
 			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(2)))
 			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(50)))
+			// Canonical operator-owned cluster identities must match Envoy snapshot exactly
+			Expect(pA.Status.ResolvedSourceCluster).To(Equal("src-shared-a"))
+			Expect(pA.Status.ResolvedShadowCluster).To(Equal("shared-diferencia--default-shared-tgt-a"))
+			Expect(pA.Status.MergedCatchAllRoute).To(BeFalse())
+			Expect(meta.FindStatusCondition(pA.Status.Conditions, ConditionSessionAttribution).Reason).To(Equal("ClusterAndHeaderIsolated"))
+			Expect(pB.Status.ResolvedShadowCluster).To(Equal("shared-diferencia--default-shared-tgt-b"))
+
+			// Setting mirrorPercentage=0 clears status.resolvedShadowCluster
+			pA.Spec.MirrorPercentage = 0
+			Expect(k8sClient.Update(ctx, &pA)).To(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnA})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(pA.Status.ResolvedShadowCluster).To(BeEmpty())
+			Expect(meta.FindStatusCondition(pA.Status.Conditions, ConditionSessionAttribution).Reason).To(Equal("MirroringDisabled"))
+		})
+
+		It("should mark merged catch-all policies transparently on status without misattribution", func() {
+			nn1 := types.NamespacedName{Name: "merged-ca-1", Namespace: "default"}
+			nn2 := types.NamespacedName{Name: "merged-ca-2", Namespace: "default"}
+			defer cleanup(nn1, nn2)
+
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nn1.Name, Namespace: nn1.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "merged-src", TargetService: "merged-tgt-1", MirrorPercentage: 15},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nn2.Name, Namespace: nn2.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "merged-src", TargetService: "merged-tgt-2", MirrorPercentage: 25},
+			})).To(Succeed())
+
+			reconciler := &ShadowPolicyReconciler{
+				Client:        k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				SnapshotCache: cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
+			}
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn1})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn2})
+			Expect(err).NotTo(HaveOccurred())
+
+			var p1, p2 trafficv1alpha1.ShadowPolicy
+			Expect(k8sClient.Get(ctx, nn1, &p1)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nn2, &p2)).To(Succeed())
+			Expect(p1.Status.MergedCatchAllRoute).To(BeTrue())
+			Expect(p2.Status.MergedCatchAllRoute).To(BeTrue())
+			Expect(p1.Status.ResolvedShadowCluster).To(Equal("merged-tgt-1"))
+			Expect(p2.Status.ResolvedShadowCluster).To(Equal("merged-tgt-2"))
+			Expect(meta.FindStatusCondition(p1.Status.Conditions, ConditionSessionAttribution).Reason).To(Equal("MergedCatchAllClusterIsolated"))
+			Expect(meta.FindStatusCondition(p2.Status.Conditions, ConditionSessionAttribution).Reason).To(Equal("MergedCatchAllClusterIsolated"))
+		})
+
+		It("should update EnvoySynced asynchronously via XDSEventBridge on ACK, NACK, disconnect, and reconnect", func() {
+			nn := types.NamespacedName{Name: "ack-bridge-pol", Namespace: "default"}
+			defer cleanup(nn)
+
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "ack-src", TargetService: "ack-tgt", MirrorPercentage: 25},
+			})).To(Succeed())
+
+			snapshotCache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
+			tracker := xds.NewConnectionTracker()
+			reconciler := &ShadowPolicyReconciler{
+				Client:        k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				SnapshotCache: snapshotCache,
+				Tracker:       tracker,
+			}
+
+			// Start XDSEventBridge (same wiring as SetupWithManager)
+			bridge := NewXDSEventBridge(k8sClient, tracker)
+			bCtx, bCancel := context.WithCancel(ctx)
+			defer bCancel()
+			go func() {
+				_ = bridge.Start(bCtx)
+			}()
+
+			// Initial reconcile before Envoy connects -> Unknown (AwaitingVerification)
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			var fetched trafficv1alpha1.ShadowPolicy
+			Expect(k8sClient.Get(ctx, nn, &fetched)).To(Succeed())
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Status).To(Equal(metav1.ConditionUnknown))
+
+			snap, err := snapshotCache.GetSnapshot(TargetNodeID)
+			Expect(err).NotTo(HaveOccurred())
+			ver := snap.GetVersion(resource.ClusterType)
+
+			// Envoy connects and ACKs CDS + LDS -> XDSEventBridge must emit GenericEvent!
+			_ = tracker.OnStreamOpen(ctx, 10, resource.ClusterType)
+			_ = tracker.OnStreamRequest(10, &discoverygrpc.DiscoveryRequest{Node: &core.Node{Id: TargetNodeID}, TypeUrl: resource.ClusterType, VersionInfo: ver})
+			_ = tracker.OnStreamRequest(10, &discoverygrpc.DiscoveryRequest{Node: &core.Node{Id: TargetNodeID}, TypeUrl: resource.ListenerType, VersionInfo: ver})
+			Eventually(bridge.EventCh, 2*time.Second).Should(Receive())
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, &fetched)).To(Succeed())
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Status).To(Equal(metav1.ConditionTrue))
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Reason).To(Equal("StreamAcked"))
+
+			// Envoy disconnects -> must NOT stay stale True(StreamAcked); flips to False(EnvoyDisconnected)
+			tracker.OnStreamClosed(10, &core.Node{Id: TargetNodeID})
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, &fetched)).To(Succeed())
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Status).To(Equal(metav1.ConditionFalse))
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Reason).To(Equal("EnvoyDisconnected"))
+
+			// Envoy reconnects and ACKs -> recovers to True(StreamAcked)
+			_ = tracker.OnStreamOpen(ctx, 11, resource.ClusterType)
+			_ = tracker.OnStreamRequest(11, &discoverygrpc.DiscoveryRequest{Node: &core.Node{Id: TargetNodeID}, TypeUrl: resource.ClusterType, VersionInfo: ver})
+			_ = tracker.OnStreamRequest(11, &discoverygrpc.DiscoveryRequest{Node: &core.Node{Id: TargetNodeID}, TypeUrl: resource.ListenerType, VersionInfo: ver})
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, nn, &fetched)).To(Succeed())
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Status).To(Equal(metav1.ConditionTrue))
+			Expect(meta.FindStatusCondition(fetched.Status.Conditions, ConditionEnvoySynced).Reason).To(Equal("StreamAcked"))
+		})
+
+		It("should recover automatically in MirrorStatsSyncer after transient Prometheus failures", func() {
+			nn := types.NamespacedName{Name: "syncer-recover", Namespace: "default"}
+			defer cleanup(nn)
+
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "rec-src", TargetService: "rec-tgt", MirrorPercentage: 10},
+			})).To(Succeed())
+
+			fetcher := &fakeMirrorFetcher{err: errors.New("connection refused")}
+			reconciler := &ShadowPolicyReconciler{
+				Client:         k8sClient,
+				Scheme:         k8sClient.Scheme(),
+				SnapshotCache:  cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
+				MetricsFetcher: fetcher,
+				MirrorTracker:  shadowmetrics.NewMirrorCountTracker(),
+			}
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			syncCtx, syncCancel := context.WithCancel(ctx)
+			defer syncCancel()
+			go func() {
+				_ = (&MirrorStatsSyncer{Reconciler: reconciler, Interval: 20 * time.Millisecond}).Start(syncCtx)
+			}()
+
+			// Outage survives without crashing, then Prometheus returns healthy count 17
+			time.Sleep(50 * time.Millisecond)
+			fetcher.set(map[string]int64{"rec-tgt": 17}, nil)
+
+			Eventually(func() int64 {
+				var p trafficv1alpha1.ShadowPolicy
+				if err := k8sClient.Get(ctx, nn, &p); err != nil {
+					return 0
+				}
+				return p.Status.TotalRequestsMirrored
+			}, 3*time.Second, 20*time.Millisecond).Should(Equal(int64(17)))
 		})
 
 		It("should fall back to a zero-cluster baseline when all policies are invalid or invalidated", func() {

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -202,13 +203,32 @@ func TestXDSServer_MTLS_ValidAndRejectedCases(t *testing.T) {
 		t.Error("expected untrusted client cert to be rejected")
 	}
 
-	// Expired client cert must be rejected
-	expCreds, err := LoadClientTLSCredentials(TLSConfig{Enabled: true, CertFile: expiredCliCert, KeyFile: expiredCliKey, CAFile: ca.pemPath}, "shadowcast-xds")
+	// Expired client cert must fail closed immediately at LoadClientTLSCredentials
+	if _, err := LoadClientTLSCredentials(TLSConfig{Enabled: true, CertFile: expiredCliCert, KeyFile: expiredCliKey, CAFile: ca.pemPath}, "shadowcast-xds"); err == nil {
+		t.Error("expected LoadClientTLSCredentials to reject expired client certificate")
+	}
+	// Not-yet-valid certificate must fail closed immediately
+	futureSrvCert, futureSrvKey := ca.issueLeaf(t, dir, "future-server", []string{"shadowcast-xds"}, x509.ExtKeyUsageServerAuth, now.Add(24*time.Hour), now.Add(48*time.Hour))
+	if _, err := LoadServerTLSCredentials(TLSConfig{Enabled: true, CertFile: futureSrvCert, KeyFile: futureSrvKey, CAFile: ca.pemPath}); err == nil {
+		t.Error("expected LoadServerTLSCredentials to reject not-yet-valid certificate")
+	}
+	// And the mTLS server must also reject an expired client cert presented directly on the wire
+	rawExpCert, err := tls.LoadX509KeyPair(expiredCliCert, expiredCliKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tryADS(expCreds, "expired-client"); err == nil {
-		t.Error("expected expired client cert to be rejected")
+	caPool, err := loadCAPool(ca.pemPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExpCreds := credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{rawExpCert},
+		RootCAs:      caPool,
+		ServerName:   "shadowcast-xds",
+	})
+	if err := tryADS(rawExpCreds, "expired-client-wire"); err == nil {
+		t.Error("expected mTLS server to reject expired client cert on the wire")
 	}
 
 	// Client trusting wrong CA must reject server certificate
@@ -219,6 +239,85 @@ func TestXDSServer_MTLS_ValidAndRejectedCases(t *testing.T) {
 	if err := tryADS(wrongCACreds, "untrusted-server"); err == nil {
 		t.Error("expected client to reject server cert signed by untrusted CA")
 	}
+
+	// Server certificate with mismatched SAN / SNI must be rejected
+	wrongSNICreds, err := LoadClientTLSCredentials(TLSConfig{Enabled: true, CertFile: cliCert, KeyFile: cliKey, CAFile: ca.pemPath}, "wrong-sni.example.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tryADS(wrongSNICreds, "invalid-san"); err == nil {
+		t.Error("expected client to reject server cert with mismatched SAN/SNI")
+	}
+
+	// TLS client presenting NO client certificate must be rejected by server (RequireAndVerifyClientCert)
+	noClientCertCreds := credentials.NewTLS(&tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    caPool,
+		ServerName: "shadowcast-xds",
+	})
+	if err := tryADS(noClientCertCreds, "missing-client-cert"); err == nil {
+		t.Error("expected server to reject TLS client without client certificate")
+	}
+
+	// Mismatched certificate/key pair must fail closed at startup
+	if err := RunServerWithOptions(context.Background(), cache, freePort(t), nil, &TLSConfig{
+		Enabled:  true,
+		CertFile: srvCert,
+		KeyFile:  cliKey,
+		CAFile:   ca.pemPath,
+	}); err == nil {
+		t.Error("expected server startup failure with mismatched cert/key pair")
+	}
+
+	// Wrong EKU (using client cert as server cert) must fail closed
+	if _, err := LoadServerTLSCredentials(TLSConfig{Enabled: true, CertFile: cliCert, KeyFile: cliKey, CAFile: ca.pemPath}); err == nil {
+		t.Error("expected LoadServerTLSCredentials to reject cert missing serverAuth EKU")
+	}
+	if _, err := LoadClientTLSCredentials(TLSConfig{Enabled: true, CertFile: srvCert, KeyFile: srvKey, CAFile: ca.pemPath}, "shadowcast-xds"); err == nil {
+		t.Error("expected LoadClientTLSCredentials to reject cert missing clientAuth EKU")
+	}
+}
+
+func TestXDSServer_PlaintextModeBackwardCompatibility(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	port := freePort(t)
+	addr := net.JoinHostPort("127.0.0.1", itoa(port))
+	cache := cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
+	snap, err := BuildFallbackSnapshotWithOptions("v-plain-1", SnapshotOptions{ListenerPort: 10001})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetSnapshot(ctx, "shadowcast-envoy", snap); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = RunServerWithOptions(ctx, cache, port, NewConnectionTracker(), &TLSConfig{Enabled: false})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(ctx)
+		if err == nil {
+			if err = stream.Send(&discoveryv3.DiscoveryRequest{Node: &corev3.Node{Id: "shadowcast-envoy"}, TypeUrl: resourcev3.ListenerType}); err == nil {
+				_, err = stream.Recv()
+			}
+		}
+		_ = conn.Close()
+		if err == nil {
+			return
+		}
+		lastErr = err
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("expected plaintext backward-compatibility mode to succeed, got: %v", lastErr)
 }
 
 func itoa(n int) string {

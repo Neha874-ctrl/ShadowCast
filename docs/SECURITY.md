@@ -54,8 +54,21 @@ This document describes the security controls implemented in ShadowCast and the 
 ## 6. Secrets, Certificates & Audit Logging
 
 - Structured JSON audit logs are emitted by `backend/app/audit.py` (`shadowcast.audit`) for startup validation, auth failures, SSRF blocks, session mutations, and circuit-breaker trips. Sensitive keys (`token`, `authorization`, `password`, `secret`, `cookie`, `api_key`, `credential`) are automatically redacted.
-- `.gitignore` excludes `certs/*.key`, `certs/*.srl`, and `certs/*.csr`.
-- **Legacy tracked test keys:** Files under `certs/ca.key` and `certs/server.key` were previously committed in repository history. Rotate any certificates derived from them, remove them from version control when ready, and store production TLS keys in Kubernetes Secrets (`kubectl create secret tls ...`).
+- `.gitignore` excludes `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `.env`, `.env.*`, `certs/*.key`, `certs/*.crt`, `certs/*.srl`, `certs/*.csr`, and `token_state.json`.
+- **Remediation of previously committed keys (`certs/ca.key`, `certs/server.key`):**
+  - Both files have been removed from the Git index with `git rm --cached` (local dev files remain intact on disk) and CI (`.github/workflows/security.yml`) now **fails** if any private key or ephemeral cert artifact is tracked.
+  - Generate fresh local dev certificates with `./scripts/generate-dev-certs.sh [output-dir]` (default: `~/.local/share/shadowcast/certs`, mode `0600` on keys).
+  - **Treat the previously committed CA and server keys as compromised.** Rotation & history-cleanup checklist (coordinate with all collaborators before force-pushing):
+    1. Generate a brand-new CA and server/client certificates with `./scripts/generate-dev-certs.sh /secure/path` (or your organization's PKI / cert-manager).
+    2. Replace TLS Secrets for every dependent component: xDS gRPC server (`--xds-tls-cert`, `--xds-tls-key`, `--xds-tls-ca`), Envoy client Secret (`shadowcast-xds-client-tls`), and any external client trusting the old CA.
+    3. Remove old keys from Git history on a fresh clone using `git-filter-repo`:
+       ```bash
+       git filter-repo --invert-paths --path certs/ca.key --path certs/server.key --path certs/ca.srl --path certs/server.csr
+       git push --force-with-lease --all
+       git push --force-with-lease --tags
+       ```
+    4. Have all collaborators re-clone or reset onto the rewritten branches.
+    5. Verify zero hits with `gitleaks detect --source . --redact` before closing the incident.
 - Example Kubernetes Secret for the FastAPI control plane:
   ```bash
   kubectl create secret generic shadowcast-api-auth \

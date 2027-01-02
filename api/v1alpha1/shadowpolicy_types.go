@@ -58,7 +58,16 @@ type HeaderMatch struct {
 
 // ShadowPolicyStatus defines the observed state of ShadowPolicy.
 type ShadowPolicyStatus struct {
-	Active                bool               `json:"active"`
+	Active bool `json:"active"`
+	// ResolvedSourceCluster is the canonical Envoy cluster name assigned to SourceService by the operator.
+	ResolvedSourceCluster string `json:"resolvedSourceCluster,omitempty"`
+	// ResolvedShadowCluster is the canonical Envoy cluster name assigned to TargetService by the operator.
+	// When multiple active policies share a targetService, this carries the disambiguated per-policy name.
+	// Cleared when mirrorPercentage is 0 or the policy is invalid/conflicting.
+	ResolvedShadowCluster string `json:"resolvedShadowCluster,omitempty"`
+	// MergedCatchAllRoute is true when this policy shares a catch-all Envoy route with another policy,
+	// so per-route X-Shadow-Session-ID header injection is intentionally suppressed to avoid misattribution.
+	MergedCatchAllRoute   bool               `json:"mergedCatchAllRoute,omitempty"`
 	TotalRequestsMirrored int64              `json:"totalRequestsMirrored,omitempty"`
 	Conditions            []metav1.Condition `json:"conditions,omitempty"`
 }

@@ -68,11 +68,14 @@ type StreamStats struct {
 
 // ConnectionTracker tracks Envoy xDS stream lifecycle, per-node per-type ACKed versions,
 // NACK details, last-known-good versions, and stale response rejection.
+// Optional onChange callback is invoked outside c.mu whenever a node connects,
+// disconnects, ACKs, or NACKs so controllers can asynchronously refresh CR status.
 type ConnectionTracker struct {
 	mu            sync.RWMutex
 	activeStreams map[int64]string
 	streamNodes   map[int64]string
 	nodes         map[string]*nodeTrackerState
+	onChange      func(nodeID string)
 	lastNodeID    string
 	lastVersion   string
 	lastError     string
@@ -83,9 +86,27 @@ type ConnectionTracker struct {
 }
 
 type nodeTrackerState struct {
+	everConnected    bool
 	connectedStreams map[int64]struct{}
 	resources        map[string]*ResourceSyncStatus
 	lastUpdateAt     time.Time
+}
+
+// SetOnChange registers a non-blocking callback invoked whenever a node's stream
+// connectivity or ACK/NACK state changes. Safe to call before or after streams open.
+func (c *ConnectionTracker) SetOnChange(fn func(nodeID string)) {
+	c.mu.Lock()
+	c.onChange = fn
+	c.mu.Unlock()
+}
+
+func (c *ConnectionTracker) notify(nodeID string) {
+	c.mu.RLock()
+	fn := c.onChange
+	c.mu.RUnlock()
+	if fn != nil {
+		fn(nodeID)
+	}
 }
 
 // NewConnectionTracker creates an initialized ConnectionTracker.
@@ -189,8 +210,24 @@ func (c *ConnectionTracker) HasActiveStream() bool {
 	return len(c.activeStreams) > 0
 }
 
-// HasAckedVersion reports whether nodeID has cleanly ACKed version for CDS and LDS
-// (and every other tracked resource type) with NO active NACK on any resource type.
+// IsNodeConnected reports whether nodeID currently has at least one active xDS stream.
+func (c *ConnectionTracker) IsNodeConnected(nodeID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns, ok := c.nodes[nodeID]
+	return ok && len(ns.connectedStreams) > 0
+}
+
+// HasNodeEverConnected reports whether nodeID has ever opened an identified xDS stream.
+func (c *ConnectionTracker) HasNodeEverConnected(nodeID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns, ok := c.nodes[nodeID]
+	return ok && ns.everConnected
+}
+
+// HasAckedVersion reports whether nodeID is currently connected and has cleanly ACKed
+// version for CDS and LDS (and every other tracked resource type) with NO active NACK.
 func (c *ConnectionTracker) HasAckedVersion(nodeID, version string) bool {
 	if version == "" {
 		return false
@@ -198,7 +235,7 @@ func (c *ConnectionTracker) HasAckedVersion(nodeID, version string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	ns, ok := c.nodes[nodeID]
-	if !ok || len(ns.resources) == 0 {
+	if !ok || len(ns.connectedStreams) == 0 || len(ns.resources) == 0 {
 		return false
 	}
 	cds, hasCDS := ns.resources[resource.ClusterType]
@@ -290,6 +327,9 @@ func (c *ConnectionTracker) OnStreamClosed(id int64, node *core.Node) {
 	c.lastUpdatedAt = time.Now().UTC()
 	c.mu.Unlock()
 	log.V(1).Info("Closed xDS stream", "streamID", id, "nodeID", nodeID)
+	if nodeID != "" {
+		c.notify(nodeID)
+	}
 }
 
 func (c *ConnectionTracker) OnDeltaStreamOpen(_ context.Context, id int64, typeURL string) error {
@@ -302,9 +342,9 @@ func (c *ConnectionTracker) OnDeltaStreamClosed(id int64, node *core.Node) {
 
 func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.DiscoveryRequest) error {
 	now := time.Now().UTC()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	var notifyNodeID string
 
+	c.mu.Lock()
 	c.totalRequests++
 	nodeID := ""
 	if req.GetNode() != nil {
@@ -316,9 +356,14 @@ func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.Discove
 
 	if nodeID != "" {
 		ns := c.ensureNodeLocked(nodeID)
+		ns.everConnected = true
+		_, wasConnected := ns.connectedStreams[id]
 		c.streamNodes[id] = nodeID
 		ns.connectedStreams[id] = struct{}{}
 		ns.lastUpdateAt = now
+		if !wasConnected {
+			notifyNodeID = nodeID
+		}
 
 		if req.GetErrorDetail() != nil {
 			rs := c.ensureResourceLocked(ns, typeURL)
@@ -329,6 +374,7 @@ func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.Discove
 			rs.NackError = errMsg
 			rs.NackVersion = version
 			rs.LastResponseAt = now
+			notifyNodeID = nodeID
 			// Preserve rs.LastGoodVersion untouched so operators know the last accepted version.
 			log.Info("Envoy rejected xDS update",
 				"streamID", id, "nodeID", nodeID, "typeURL", typeURL,
@@ -352,6 +398,7 @@ func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.Discove
 				// Clear NACK strictly for THIS resource type only.
 				rs.NackError = ""
 				rs.NackVersion = ""
+				notifyNodeID = nodeID
 				log.V(1).Info("Envoy ACKed xDS update",
 					"streamID", id, "nodeID", nodeID, "typeURL", typeURL, "version", version)
 			}
@@ -362,6 +409,11 @@ func (c *ConnectionTracker) OnStreamRequest(id int64, req *discoverygrpc.Discove
 	}
 
 	c.lastUpdatedAt = now
+	c.mu.Unlock()
+
+	if notifyNodeID != "" {
+		c.notify(notifyNodeID)
+	}
 	return nil
 }
 

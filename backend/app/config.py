@@ -81,6 +81,15 @@ def validate_security_config() -> list[str]:
     return tokens
 
 
+# Explicit persistent revocation/rotation storage for TokenManager.
+# In production, startup fails closed if TOKEN_PERSISTENCE_REQUIRED is true and
+# TOKEN_STATE_FILE is missing, unwritable, or corrupted.
+TOKEN_STATE_FILE = os.getenv("TOKEN_STATE_FILE", str(DATA_DIR / "token_state.json")).strip()
+TOKEN_PERSISTENCE_REQUIRED = os.getenv(
+    "TOKEN_PERSISTENCE_REQUIRED",
+    "0" if DEV_MODE else "1",
+).strip().lower() in {"1", "true", "yes"}
+
 # Comma-separated explicit CORS origin allowlist (no wildcard default).
 CORS_ORIGINS = [
     origin.strip()

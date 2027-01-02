@@ -50,7 +50,8 @@ backend:
 
 diferencia:
   replicas: 1
-  image: "python:3.12-slim"
+  image: "shadowcast/diferencia:latest"
+  imagePullPolicy: IfNotPresent
   primaryUrl: "http://order-service.default.svc.cluster.local:8080"
   candidateUrl: "http://shadow-service.default.svc.cluster.local:8080"
   ignoredFields: "timestamp,traceId,requestId"
@@ -61,6 +62,9 @@ diferencia:
 
 prometheus:
   scrapeInterval: "5s"
+  # In-cluster Kubernetes Service DNS endpoint for operator MirrorStatsSyncer and backend.
+  # For host-based local dev, port-forward svc/prometheus-service 9090:9090 and use http://127.0.0.1:9090.
+  serviceUrl: "http://prometheus-service.default.svc.cluster.local:9090"
   # Optional local dev controller scrape target (set empty string to disable in cluster)
   controllerTarget: "172.18.0.1:8082"
 

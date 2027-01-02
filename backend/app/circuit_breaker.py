@@ -27,6 +27,7 @@ VALID_ATTRIBUTION_STATUSES = {
     "ISOLATED",
     "SESSION_SCOPED_DIFERENCIA",
     "SHARED_CLUSTER_AMBIGUOUS",
+    "PENDING_CLUSTER_IDENTITY",
 }
 
 DEFAULT_MIN_SAMPLES = 5
@@ -37,17 +38,38 @@ DEFAULT_THRESHOLD = 0.20
 
 
 def resolve_session_cluster_names(session: dict[str, Any]) -> tuple[str, str]:
-    """Return exact (primary_cluster, shadow_cluster) Envoy cluster names for a session.
+    """Return canonical (primary_cluster, shadow_cluster) Envoy cluster names for a session.
 
-    Matches the Go operator's naming convention (short service name unless qualified)
-    without collapsing unrelated shadow services onto a shared wildcard regex.
+    Prefers operator-owned ShadowPolicy.status fields synced into session["k8s_sync"]
+    (`resolvedSourceCluster` / `resolvedShadowCluster`) so Go and Python never diverge.
+    Only falls back to short hostname when no Kubernetes sync record exists yet (e.g. unit
+    tests or non-K8s sessions). Use `get_canonical_shadow_cluster()` inside the watchdog
+    when missing operator status must fail safely as PENDING_CLUSTER_IDENTITY.
     """
+    k8s_sync = session.get("k8s_sync") if isinstance(session.get("k8s_sync"), dict) else {}
     pri_host = (urlparse(str(session.get("primary_url", ""))).hostname or "").lower()
     shad_host = (urlparse(str(session.get("shadow_url", ""))).hostname or "").lower()
 
-    pri_cluster = pri_host.split(".")[0] if pri_host else ""
-    shad_cluster = shad_host.split(".")[0] if shad_host else ""
+    pri_cluster = str(k8s_sync.get("resolvedSourceCluster") or "").strip() or (pri_host.split(".")[0] if pri_host else "")
+    shad_cluster = str(k8s_sync.get("resolvedShadowCluster") or "").strip() or (shad_host.split(".")[0] if shad_host else "")
     return pri_cluster, shad_cluster
+
+
+def get_canonical_shadow_cluster(session: dict[str, Any]) -> tuple[str, bool]:
+    """Return (resolved_shadow_cluster, is_canonical).
+
+    When a session is linked to Kubernetes (`k8s_sync.synced` is True), strictly requires
+    the Go-operator-published `status.resolvedShadowCluster`. Missing status returns
+    ("", False) so the watchdog NEVER guesses an arbitrary or shared cluster name.
+    """
+    k8s_sync = session.get("k8s_sync") if isinstance(session.get("k8s_sync"), dict) else {}
+    canonical = str(k8s_sync.get("resolvedShadowCluster") or "").strip()
+    if canonical:
+        return canonical, True
+    if k8s_sync.get("synced") is True:
+        return "", False
+    _, fallback = resolve_session_cluster_names(session)
+    return fallback, bool(fallback)
 
 
 def _prom_label_escape(value: str) -> str:
@@ -343,6 +365,27 @@ class CircuitBreakerRegistry:
     def remove(self, session_id: str) -> None:
         with self._lock:
             self._entries.pop(session_id, None)
+
+    def mark_pending_identity(
+        self,
+        session: dict[str, Any],
+        *,
+        now_iso: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record that canonical status.resolvedShadowCluster is not yet published by the Go operator."""
+        sid = str(session["id"])
+        ts_iso = now_iso or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            entry = self._entries.get(sid)
+            if entry is None:
+                entry = CircuitBreakerEntry.from_session(session)
+                self._entries[sid] = entry
+            changed = entry.attribution_status != "PENDING_CLUSTER_IDENTITY"
+            entry.attribution_status = "PENDING_CLUSTER_IDENTITY"
+            entry.shared_with = []
+            entry.last_skip_reason = "pending_cluster_identity"
+            entry.last_evaluated_at = ts_iso
+            return changed, entry.to_dict()
 
     def mark_ambiguous(
         self,

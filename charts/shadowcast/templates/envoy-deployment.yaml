@@ -21,6 +21,12 @@ spec:
         prometheus.io/port: {{ default 9901 .Values.envoy.adminPort | quote }}
         prometheus.io/path: "/stats/prometheus"
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
       containers:
       - name: envoy
         image: {{ default "envoyproxy/envoy:v1.28.0" .Values.envoy.image }}
@@ -82,7 +88,7 @@ spec:
       - name: envoy-xds-tls
         secret:
           secretName: {{ required "envoy.xdsTls.existingSecret is required when envoy.xdsTls.enabled is true" .Values.envoy.xdsTls.existingSecret | quote }}
-          defaultMode: 0400
+          defaultMode: 0440
           items:
           - key: tls.crt
             path: tls.crt

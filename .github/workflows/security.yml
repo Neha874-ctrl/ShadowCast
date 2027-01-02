@@ -23,12 +23,15 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
+          GITLEAKS_ENABLE_COMMENTS: false
         continue-on-error: false
 
       - name: Check for tracked private key files or hardcoded dev tokens
         run: |
-          if git ls-files | grep -E '\.(key|pem|p12)$'; then
-            echo "WARNING: Tracked private key files detected. Rotate and remove from git tracking."
+          if git ls-files | grep -E '\.(key|pem|p12|pfx|jks|csr|srl)$'; then
+            echo "ERROR: Tracked private key or ephemeral certificate artifact detected."
+            exit 1
           fi
           if git grep -n "sc-dev-token-change-in-prod" -- ':!backend/app/config.py' ':!backend/tests/' ':!.github/workflows/security.yml' ':!README.md'; then
             echo "ERROR: Hardcoded legacy dev token found outside denylist/tests."

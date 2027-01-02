@@ -26,11 +26,24 @@ go.work
 *.swo
 *~
 
-# Kubeconfig and local TLS private keys might contain secrets
+# Kubeconfig, environment files, and TLS private keys/artifacts
 *.kubeconfig
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+.env
+.env.*
+!.env.example
 certs/*.key
+certs/*.pem
 certs/*.srl
 certs/*.csr
+certs/*.crt
+certs/san.ext
+token_state.json
+token_state.json.lock
 apiserver
 shadowcast-api-server
 shadowcast-controller

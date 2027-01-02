@@ -179,40 +179,84 @@ class SessionStateStore:
             logger.error("Failed to back up corrupt session store: %s", exc)
             return None
 
+    def _cleanup_orphaned_tmp_files(self) -> int:
+        """Remove leftover temp files left behind by an abruptly terminated writer."""
+        removed = 0
+        pattern = f".{self.state_file.name}.*.tmp"
+        for tmp in self.state_file.parent.glob(pattern):
+            try:
+                tmp.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def _read_disk_locked(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], int, bool]:
+        """Read and validate JSON state from disk while caller holds file lock."""
+        raw_text = self.state_file.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError("top-level JSON value must be an object")
+        sessions_raw = raw.get("sessions", {})
+        anomalies_raw = raw.get("anomalies", [])
+        if not isinstance(sessions_raw, dict) or not isinstance(anomalies_raw, list):
+            raise ValueError("expected 'sessions' object and 'anomalies' list")
+
+        disk_rev = int(raw.get("revision", 0) or 0)
+        normalized_any = False
+        loaded_sessions: dict[str, dict[str, Any]] = {}
+        for sid, sess in sessions_raw.items():
+            if not isinstance(sess, dict):
+                normalized_any = True
+                continue
+            sess.setdefault("id", sid)
+            if normalize_session(sess):
+                normalized_any = True
+            loaded_sessions[sid] = sess
+
+        loaded_anomalies: list[dict[str, Any]] = []
+        for item in anomalies_raw[-MAX_ANOMALIES:]:
+            if isinstance(item, dict):
+                loaded_anomalies.append(item)
+        return loaded_sessions, loaded_anomalies, disk_rev, normalized_any
+
+    def _refresh_from_disk_if_newer_locked(self) -> bool:
+        """Reload disk state when another process committed a newer revision.
+
+        Prevents silent stale overwrites / lost updates across independent processes
+        sharing the same local/shared filesystem path. Multi-replica deployments across
+        separate filesystems are NOT supported and must use replicas=1 or a shared DB.
+        """
+        if not self.state_file.exists():
+            return False
+        try:
+            disk_sessions, disk_anomalies, disk_rev, _ = self._read_disk_locked()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return False
+        if disk_rev > self.revision:
+            self.sessions.clear()
+            self.sessions.update(disk_sessions)
+            self.anomalies.clear()
+            self.anomalies.extend(disk_anomalies)
+            self.revision = disk_rev
+            return True
+        return False
+
     def load(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
         """Load, validate, and normalize persisted state from disk."""
         with self._lock:
             self.sessions.clear()
             self.anomalies.clear()
+            self._cleanup_orphaned_tmp_files()
             if not self.state_file.exists():
                 return self.sessions, self.anomalies
 
             lock_fh = self._acquire_file_lock(shared=True)
             try:
-                raw_text = self.state_file.read_text(encoding="utf-8")
-                raw = json.loads(raw_text)
-                if not isinstance(raw, dict):
-                    raise ValueError("top-level JSON value must be an object")
-                sessions_raw = raw.get("sessions", {})
-                anomalies_raw = raw.get("anomalies", [])
-                if not isinstance(sessions_raw, dict) or not isinstance(anomalies_raw, list):
-                    raise ValueError("expected 'sessions' object and 'anomalies' list")
-
-                self.revision = int(raw.get("revision", 0) or 0)
-                normalized_any = False
-                for sid, sess in sessions_raw.items():
-                    if not isinstance(sess, dict):
-                        normalized_any = True
-                        continue
-                    sess.setdefault("id", sid)
-                    if normalize_session(sess):
-                        normalized_any = True
-                    self.sessions[sid] = sess
-
-                for item in anomalies_raw[-MAX_ANOMALIES:]:
-                    if isinstance(item, dict):
-                        self.anomalies.append(item)
-
+                loaded_sessions, loaded_anomalies, disk_rev, normalized_any = self._read_disk_locked()
+                self.revision = disk_rev
+                self.sessions.update(loaded_sessions)
+                self.anomalies.extend(loaded_anomalies)
                 if normalized_any:
                     logger.info("Normalized session state invariants during load")
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -229,66 +273,81 @@ class SessionStateStore:
                 self._release_file_lock(lock_fh)
             return self.sessions, self.anomalies
 
+    def _save_locked(self) -> None:
+        """Atomically persist sessions and anomalies while caller holds RLock and LOCK_EX."""
+        tmp_path: str | None = None
+        try:
+            # Never overwrite a newer disk revision with a lower stale revision.
+            disk_rev = self.revision
+            if self.state_file.exists():
+                try:
+                    _, _, on_disk, _ = self._read_disk_locked()
+                    if on_disk > disk_rev:
+                        disk_rev = on_disk
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+            next_rev = disk_rev + 1
+            payload = {
+                "schema_version": SCHEMA_VERSION,
+                "revision": next_rev,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "sessions": self.sessions,
+                "anomalies": self.anomalies[-MAX_ANOMALIES:],
+            }
+            encoded = json.dumps(payload, indent=2, sort_keys=False).encode("utf-8")
+
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{self.state_file.name}.",
+                suffix=".tmp",
+                dir=str(self.state_file.parent),
+            )
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as tmp_f:
+                    tmp_f.write(encoded)
+                    tmp_f.flush()
+                    os.fsync(tmp_f.fileno())
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+
+            os.replace(tmp_path, self.state_file)
+            tmp_path = None
+
+            # Flush parent directory entry so rename survives abrupt crashes.
+            try:
+                dir_fd = os.open(str(self.state_file.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+
+            self.revision = next_rev
+            self.last_write_error = None
+        except OSError as exc:
+            self.last_write_error = str(exc)
+            logger.error("Failed to atomically save session state: %s", exc)
+            raise
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     def save(self) -> None:
         """Atomically persist sessions and anomalies to disk with fsync + os.replace."""
         with self._lock:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             lock_fh = self._acquire_file_lock(shared=False)
-            tmp_path: str | None = None
             try:
-                next_rev = self.revision + 1
-                payload = {
-                    "schema_version": SCHEMA_VERSION,
-                    "revision": next_rev,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                    "sessions": self.sessions,
-                    "anomalies": self.anomalies[-MAX_ANOMALIES:],
-                }
-                encoded = json.dumps(payload, indent=2, sort_keys=False).encode("utf-8")
-
-                fd, tmp_path = tempfile.mkstemp(
-                    prefix=f".{self.state_file.name}.",
-                    suffix=".tmp",
-                    dir=str(self.state_file.parent),
-                )
-                try:
-                    os.fchmod(fd, 0o600)
-                    with os.fdopen(fd, "wb") as tmp_f:
-                        tmp_f.write(encoded)
-                        tmp_f.flush()
-                        os.fsync(tmp_f.fileno())
-                except BaseException:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    raise
-
-                os.replace(tmp_path, self.state_file)
-                tmp_path = None
-
-                # Flush parent directory entry so rename survives abrupt crashes.
-                try:
-                    dir_fd = os.open(str(self.state_file.parent), os.O_RDONLY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-                except OSError:
-                    pass
-
-                self.revision = next_rev
-                self.last_write_error = None
-            except OSError as exc:
-                self.last_write_error = str(exc)
-                logger.error("Failed to atomically save session state: %s", exc)
-                raise
+                self._save_locked()
             finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
                 self._release_file_lock(lock_fh)
 
     def snapshot_sessions(self) -> list[dict[str, Any]]:
@@ -308,18 +367,28 @@ class SessionStateStore:
 
     def put_session(self, session: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            normalize_session(session)
-            self.sessions[session["id"]] = session
-            self.save()
-            return copy.deepcopy(session)
+            lock_fh = self._acquire_file_lock(shared=False)
+            try:
+                self._refresh_from_disk_if_newer_locked()
+                normalize_session(session)
+                self.sessions[session["id"]] = session
+                self._save_locked()
+                return copy.deepcopy(session)
+            finally:
+                self._release_file_lock(lock_fh)
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
-            if session_id not in self.sessions:
-                return False
-            del self.sessions[session_id]
-            self.save()
-            return True
+            lock_fh = self._acquire_file_lock(shared=False)
+            try:
+                self._refresh_from_disk_if_newer_locked()
+                if session_id not in self.sessions:
+                    return False
+                del self.sessions[session_id]
+                self._save_locked()
+                return True
+            finally:
+                self._release_file_lock(lock_fh)
 
     def reconcile_with_k8s(self, live_policies: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
         """Reconcile persisted session status and metrics flags against live ShadowPolicy CRs.

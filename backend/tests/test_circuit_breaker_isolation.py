@@ -504,6 +504,13 @@ def test_shared_diferencia_cluster_with_session_scoped_metrics_full_isolation(mo
     _reset(monkeypatch)
     sa = _sess("dif-iso-a", "diferencia-service", threshold=0.20, recovery_threshold=0.10, cooldown=0.0, auto_recover=True, rec_required=1)
     sb = _sess("dif-iso-b", "diferencia-service", threshold=0.20, recovery_threshold=0.10, cooldown=0.0, auto_recover=True, rec_required=1)
+    for s in (sa, sb):
+        s["k8s_sync"] = {
+            "synced": True,
+            "resolvedSourceCluster": f"{s['id']}-primary",
+            "resolvedShadowCluster": "diferencia-service",
+            "mergedCatchAllRoute": False,
+        }
     main.state_store.put_session(sa)
     main.state_store.put_session(sb)
     main.circuit_breakers.sync_from_session(sa)
@@ -601,3 +608,90 @@ def test_missing_telemetry_preserves_state_and_metrics_api_match(monkeypatch):
     assert result["delta"]["circuit_breaker_status"] == "HALF_OPEN"
     assert result["delta"]["circuit_breaker_state"] == "HALF_OPEN"
     assert result["delta"]["attribution_status"] == "ISOLATED"
+
+
+def test_canonical_cluster_identity_sync_pending_and_rename(monkeypatch):
+    """Issue #2: consume operator status.resolvedShadowCluster; fail safely when missing."""
+    _reset(monkeypatch)
+    # Synced to K8s but operator has NOT populated status.resolvedShadowCluster yet
+    sa = _sess("k8s-pend", "shadow-shared", threshold=0.20)
+    sa["k8s_sync"] = {"synced": True, "crd_name": "k8s-pend"}
+    main.state_store.put_session(sa)
+    main.circuit_breakers.sync_from_session(sa)
+
+    called_prom = False
+
+    async def should_not_guess_prom(_query: str):
+        nonlocal called_prom
+        called_prom = True
+        return (time.time(), 0.99)
+
+    monkeypatch.setattr(main.k8s_bridge, "list_shadow_policies", lambda: {
+        "k8s-pend": {"metadata": {"name": "k8s-pend"}, "status": {"active": False}},
+    })
+    monkeypatch.setattr(main, "prom_instant_sample_optional", should_not_guess_prom)
+    asyncio.run(main.circuit_breaker_watchdog())
+
+    assert called_prom is False
+    assert main.SESSIONS["k8s-pend"]["status"] == "ACTIVE"
+    assert main.SESSIONS["k8s-pend"]["circuit_breaker"]["attribution_status"] == "PENDING_CLUSTER_IDENTITY"
+    assert main.SESSIONS["k8s-pend"]["circuit_breaker"]["last_skip_reason"] == "pending_cluster_identity"
+
+    # Now operator publishes the disambiguated canonical cluster identity -> watchdog uses THAT exact name
+    queried: list[str] = []
+
+    async def capture_canonical(query: str):
+        queried.append(query)
+        ts = time.time()
+        if "increase(" in query:
+            return (ts, 20.0)
+        return (ts, 0.85)
+
+    monkeypatch.setattr(main.k8s_bridge, "list_shadow_policies", lambda: {
+        "k8s-pend": {
+            "metadata": {"name": "k8s-pend"},
+            "status": {
+                "active": True,
+                "resolvedSourceCluster": "src-a",
+                "resolvedShadowCluster": "shadow-shared--default-k8s-pend",
+                "mergedCatchAllRoute": False,
+            },
+        },
+    })
+    monkeypatch.setattr(main, "prom_instant_sample_optional", capture_canonical)
+    asyncio.run(main.circuit_breaker_watchdog())
+
+    assert any('envoy_cluster_name="shadow-shared--default-k8s-pend"' in q for q in queried)
+    assert main.SESSIONS["k8s-pend"]["status"] == "CIRCUIT_BREAKER_TRIPPED"
+    assert main.SESSIONS["k8s-pend"]["circuit_breaker"]["shadow_cluster"] == "shadow-shared--default-k8s-pend"
+
+
+def test_merged_catch_all_route_never_uses_ambiguous_diferencia_default(monkeypatch):
+    """Issue #3: merged catch-all policies sharing one cluster must mark SHARED_CLUSTER_AMBIGUOUS."""
+    _reset(monkeypatch)
+    sa = _sess("mc-a", "shared-dif", threshold=0.20)
+    sb = _sess("mc-b", "shared-dif", threshold=0.20)
+    for s in (sa, sb):
+        s["k8s_sync"] = {
+            "synced": True,
+            "resolvedSourceCluster": "shared-src",
+            "resolvedShadowCluster": "shared-dif",
+            "mergedCatchAllRoute": True,
+        }
+        main.state_store.put_session(s)
+        main.circuit_breakers.sync_from_session(s)
+
+    called = False
+
+    async def prom_should_not_run(_q: str):
+        nonlocal called
+        called = True
+        return (time.time(), 0.99)
+
+    monkeypatch.setattr(main, "prom_instant_sample_optional", prom_should_not_run)
+    asyncio.run(main.circuit_breaker_watchdog())
+
+    assert called is False
+    for sid in ("mc-a", "mc-b"):
+        assert main.SESSIONS[sid]["status"] == "ACTIVE"
+        assert main.SESSIONS[sid]["circuit_breaker"]["attribution_status"] == "SHARED_CLUSTER_AMBIGUOUS"

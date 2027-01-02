@@ -200,3 +200,183 @@ def test_session_lifecycle_and_prometheus_http_sd(monkeypatch):
         deleted = client.delete(f"/api/v1/sessions/{sid}", headers=headers)
         assert deleted.status_code == 200
         assert client.get("/api/v1/sessions", headers=headers).json() == []
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://[::1]:8080/",
+        "http://0.0.0.0:8080/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]:8080/",
+        "http://2130706433:8080/",
+    ],
+)
+def test_ssrf_blocks_ipv6_unspecified_and_obfuscated_literals(bad_url):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc_info:
+        security.validate_url_ssrf(bad_url)
+    assert exc_info.value.status_code == 422
+
+
+def test_ssrf_pinned_http_get_prevents_dns_rebinding_and_blocks_redirects():
+    import asyncio
+    from fastapi import HTTPException
+    import httpx
+
+    captured: list[tuple[str, dict, dict]] = []
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            self.follow_redirects = _kwargs.get("follow_redirects")
+            assert self.follow_redirects is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None, extensions=None):
+            captured.append((url, dict(headers or {}), dict(extensions or {})))
+            if "/redirect" in url:
+                return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+            return httpx.Response(200, text="ok")
+
+    with patch("app.security.httpx.AsyncClient", FakeAsyncClient):
+        # Even if DNS later rebinds evil.example.com -> 127.0.0.1, pinned_http_get dials 93.184.216.34 directly
+        resp = asyncio.run(security.pinned_http_get("https://evil.example.com/healthz", "93.184.216.34"))
+        assert resp.status_code == 200
+        assert captured[0][0] == "https://93.184.216.34:443/healthz"
+        assert captured[0][1]["Host"] == "evil.example.com"
+        assert captured[0][2]["sni_hostname"] == "evil.example.com"
+
+        # 302 redirect to metadata endpoint must be rejected with 422
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(security.pinned_http_get("http://evil.example.com/redirect", "93.184.216.34"))
+        assert exc_info.value.status_code == 422
+        assert "Redirect (302)" in exc_info.value.detail
+
+        # Passing a restricted IP directly to pinned_http_get must fail closed
+        with pytest.raises(HTTPException) as exc_info2:
+            asyncio.run(security.pinned_http_get("http://evil.example.com/", "169.254.169.254"))
+        assert exc_info2.value.status_code == 422
+
+
+def test_token_expiration_revocation_rotation_and_restart_persistence(tmp_path: Path):
+    import concurrent.futures
+    import time
+
+    rev_file = tmp_path / "revocations.json"
+    mgr = security.TokenManager(state_file=rev_file)
+
+    tok_valid = security.generate_secure_token()
+    tok_expired = security.generate_secure_token()
+    assert len(tok_valid) >= 32 and tok_valid != tok_expired
+
+    mgr.register_token(tok_valid, expires_at=time.time() + 300)
+    mgr.register_token(tok_expired, expires_at=time.time() - 5)
+
+    assert mgr.verify(tok_valid) == (True, "ok")
+    assert mgr.verify(tok_expired) == (False, "expired_api_token")
+
+    # Rotate with revoke_old=True -> old token stops working immediately
+    tok_rotated = mgr.rotate_token(revoke_old=True)
+    assert mgr.verify(tok_rotated) == (True, "ok")
+    assert mgr.verify(tok_valid) == (False, "revoked_api_token")
+
+    # Revocations persisted as SHA-256 digests only (never plaintext)
+    persisted_text = rev_file.read_text(encoding="utf-8")
+    assert tok_valid not in persisted_text
+    assert tok_rotated not in persisted_text
+
+    # Simulated restart: fresh TokenManager loads revocation digests from disk
+    restarted = security.TokenManager(state_file=rev_file)
+    restarted.register_token(tok_rotated)
+    restarted._load_revocations_locked()
+    assert restarted.verify(tok_valid) == (False, "revoked_api_token")
+    assert restarted.verify(tok_rotated) == (True, "ok")
+
+    # Concurrent rotations must always leave exactly one active valid token (never empty/corrupt)
+    def do_rotate(_: int) -> str:
+        return mgr.rotate_token(revoke_old=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        rotated_tokens = list(pool.map(do_rotate, range(16)))
+
+    active = mgr.active_tokens()
+    assert len(active) == 1
+    assert active[0] in rotated_tokens
+    assert mgr.verify(active[0]) == (True, "ok")
+
+
+def test_helm_rbac_and_workload_security_least_privilege():
+    import subprocess
+    import yaml
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    rendered = subprocess.check_output(
+        ["helm", "template", "shadowcast", str(repo_root / "charts" / "shadowcast")],
+        text=True,
+    )
+    docs = [d for d in yaml.safe_load_all(rendered) if isinstance(d, dict)]
+
+    for doc in docs:
+        kind = doc.get("kind")
+        name = (doc.get("metadata") or {}).get("name", "")
+        if kind == "ClusterRole" and name == "shadowcast-controller-manager-role":
+            for rule in doc.get("rules", []):
+                assert "configmaps" not in rule.get("resources", []), "operator must not have unused configmaps RBAC"
+                assert "*" not in rule.get("verbs", [])
+        if kind == "ClusterRole" and name == "prometheus-role":
+            for rule in doc.get("rules", []):
+                assert "nodes/proxy" not in rule.get("resources", []), "prometheus must not have nodes/proxy access"
+        if kind == "ClusterRoleBinding":
+            assert doc.get("roleRef", {}).get("name") != "cluster-admin"
+        if kind == "Deployment":
+            pod_spec = doc["spec"]["template"]["spec"]
+            assert not pod_spec.get("hostNetwork", False)
+            for vol in pod_spec.get("volumes", []):
+                assert "hostPath" not in vol
+            for c in pod_spec.get("containers", []):
+                sc = c.get("securityContext") or {}
+                assert sc.get("privileged") is not True
+                assert sc.get("allowPrivilegeEscalation") is False
+                assert "ALL" in (sc.get("capabilities") or {}).get("drop", [])
+            if name in {"envoy-proxy", "diferencia"}:
+                assert pod_spec.get("automountServiceAccountToken") is False
+            if name == "diferencia":
+                assert pod_spec["securityContext"]["runAsNonRoot"] is True
+                assert pod_spec["securityContext"]["runAsUser"] == 10001
+                assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+                c = pod_spec["containers"][0]
+                assert c["securityContext"]["readOnlyRootFilesystem"] is True
+                assert "pip install" not in " ".join(c.get("command", []) + c.get("args", []))
+
+
+def test_token_manager_fails_closed_when_persistence_required_or_corrupt(tmp_path: Path):
+    # Empty state_file with persistence_required=True must fail startup
+    no_file = security.TokenManager(state_file=None, persistence_required=True)
+    with pytest.raises(RuntimeError, match="TOKEN_STATE_FILE is empty"):
+        no_file.refresh()
+
+    # Corrupt JSON revocation file must fail closed (never silently accept revoked tokens)
+    bad_file = tmp_path / "corrupt_tokens.json"
+    bad_file.write_text("{corrupt-json", encoding="utf-8")
+    corrupt_mgr = security.TokenManager(state_file=bad_file, persistence_required=True)
+    with pytest.raises(RuntimeError, match="Corrupt or unreadable token revocation state"):
+        corrupt_mgr.refresh()
+
+    # Valid persistent store rejects re-registering a previously revoked token
+    good_file = tmp_path / "token_state.json"
+    mgr = security.TokenManager(state_file=good_file, persistence_required=True)
+    tok = security.generate_secure_token()
+    mgr.register_token(tok)
+    mgr.revoke_token(tok)
+    with pytest.raises(ValueError, match="previously revoked"):
+        mgr.register_token(tok)
+
+    # Fresh instance loads revocation and rejects the revoked token
+    restarted = security.TokenManager(state_file=good_file, persistence_required=True)
+    assert restarted.verify(tok) == (False, "revoked_api_token")

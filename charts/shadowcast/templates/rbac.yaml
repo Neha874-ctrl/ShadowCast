@@ -12,12 +12,18 @@ rules:
   - apiGroups: ["traffic.shadowcast.io"]
     resources:
       - shadowpolicies
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["traffic.shadowcast.io"]
+    resources:
       - shadowpolicies/status
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["traffic.shadowcast.io"]
+    resources:
       - shadowpolicies/finalizers
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+    verbs: ["update"]
   - apiGroups: [""]
-    resources: ["configmaps", "events"]
-    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]

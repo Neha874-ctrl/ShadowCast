@@ -20,10 +20,25 @@ spec:
         prometheus.io/port: {{ default 8060 .Values.diferencia.metricsPort | quote }}
         prometheus.io/path: "/metrics"
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: diferencia
-          image: {{ default "python:3.12-slim" .Values.diferencia.image }}
+          image: {{ default "shadowcast/diferencia:latest" .Values.diferencia.image }}
+          imagePullPolicy: {{ default "IfNotPresent" .Values.diferencia.imagePullPolicy }}
           env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: TMPDIR
+              value: "/tmp"
             - name: PRIMARY_URL
               value: {{ default (printf "http://order-service.%s.svc.cluster.local:8080" .Release.Namespace) .Values.diferencia.primaryUrl | quote }}
             - name: CANDIDATE_URL
@@ -38,14 +53,10 @@ spec:
               value: {{ default 8080 .Values.diferencia.proxyPort | quote }}
             - name: METRICS_PORT
               value: {{ default 8060 .Values.diferencia.metricsPort | quote }}
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              pip install --no-cache-dir flask requests prometheus-client && python /app/app.py
+          command: ["python", "/app/app.py"]
           volumeMounts:
-            - name: diferencia-app
-              mountPath: /app
-              readOnly: true
+            - name: tmp
+              mountPath: /tmp
           ports:
             - containerPort: {{ default 8080 .Values.diferencia.proxyPort }}
               name: proxy
@@ -55,20 +66,31 @@ spec:
             httpGet:
               path: /healthz
               port: {{ default 8080 .Values.diferencia.proxyPort }}
-            initialDelaySeconds: 5
+            initialDelaySeconds: 3
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: {{ default 8080 .Values.diferencia.proxyPort }}
-            initialDelaySeconds: 15
+            initialDelaySeconds: 10
             periodSeconds: 10
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
       volumes:
-        - name: diferencia-app
-          configMap:
-            name: diferencia-app-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

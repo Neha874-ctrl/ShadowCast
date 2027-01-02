@@ -207,3 +207,69 @@ def test_fastapi_lifespan_metrics_sd_and_unique_ids(monkeypatch):
         })
         assert r1.status_code == 201 and r2.status_code == 201
         assert r1.json()["id"] != r2.json()["id"]
+
+
+def test_multiprocess_concurrent_writes_preserve_all_sessions(tmp_path: Path):
+    """Two independent OS processes writing to the same state_file must not lose updates."""
+    import subprocess
+
+    sf = tmp_path / "mp_sessions.json"
+    worker_script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pathlib import Path; "
+        "from app.state_store import SessionStateStore; "
+        "sf = Path(sys.argv[2]); prefix = sys.argv[3]; count = int(sys.argv[4]); "
+        "store = SessionStateStore(sf); "
+        "[store.put_session({'id': f'{prefix}-{i}', 'workspace': 'default', 'name': f'{prefix}-{i}', "
+        "'primary_url': 'http://order-service.default.svc.cluster.local:8080/', "
+        "'shadow_url': 'http://shadow-service.default.svc.cluster.local:8080/', "
+        "'mirror_percentage': i % 100, 'status': 'ACTIVE', 'circuit_breaker_active': False, "
+        "'prometheus_active': True}) for i in range(count)]"
+    )
+    p1 = subprocess.Popen([sys.executable, "-c", worker_script, str(BACKEND_DIR), str(sf), "proc-a", "15"])
+    p2 = subprocess.Popen([sys.executable, "-c", worker_script, str(BACKEND_DIR), str(sf), "proc-b", "15"])
+    assert p1.wait(timeout=30) == 0
+    assert p2.wait(timeout=30) == 0
+
+    reloaded = SessionStateStore(sf)
+    assert len(reloaded.sessions) == 30
+    for prefix in ("proc-a", "proc-b"):
+        for i in range(15):
+            assert f"{prefix}-{i}" in reloaded.sessions
+    assert reloaded.revision == 30
+    assert reloaded.last_corrupt_backup is None
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_stale_temp_file_cleanup_and_same_session_concurrent_reads_writes(tmp_path: Path):
+    sf = tmp_path / "sessions.json"
+    store = SessionStateStore(sf)
+    store.put_session(_make_session("shared-1", status="ACTIVE", pct=10))
+
+    # Simulate interrupted writer leaving an orphaned temp file behind
+    orphan = tmp_path / ".sessions.json.interrupted.tmp"
+    orphan.write_text('{"partial":', encoding="utf-8")
+
+    reloaded = SessionStateStore(sf)
+    assert not orphan.exists()
+    assert "shared-1" in reloaded.sessions
+    assert reloaded.sessions["shared-1"]["mirror_percentage"] == 10
+
+    # Concurrent same-session updates + concurrent reads must never corrupt JSON
+    def update_pct(val: int) -> None:
+        s = _make_session("shared-1", status="ACTIVE", pct=val)
+        reloaded.put_session(s)
+
+    def read_all(_: int) -> None:
+        snap = reloaded.snapshot_sessions()
+        assert all(isinstance(x, dict) for x in snap)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        futs = [pool.submit(update_pct, i % 100) for i in range(20)]
+        futs += [pool.submit(read_all, i) for i in range(20)]
+        for f in futs:
+            f.result()
+
+    final = SessionStateStore(sf)
+    assert "shared-1" in final.sessions
+    assert final.last_corrupt_backup is None

@@ -185,23 +185,33 @@ func normalizedHeaderSignature(headers []trafficv1alpha1.HeaderMatch) string {
 	return strings.Join(parts, "&")
 }
 
-// PolicyClusterNames holds the collision-free Envoy cluster names assigned to a ShadowPolicy.
+// PolicyClusterNames holds the collision-free Envoy cluster names and route-merge
+// attribution metadata assigned to a ShadowPolicy.
 type PolicyClusterNames struct {
-	SourceCluster string
-	TargetCluster string
+	SourceCluster       string
+	TargetCluster       string
+	MergedCatchAllRoute bool
 }
 
 // ResolvePolicyClusters returns the exact Envoy source and target cluster names assigned
 // to each policy, keyed by "<namespace>/<name>". This is the single source of truth shared
-// by snapshot generation and Prometheus/Envoy mirror-counter association.
+// by snapshot generation, ShadowPolicy.status, and Prometheus/Envoy mirror-counter association.
 func ResolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) map[string]PolicyClusterNames {
 	resolved := resolvePolicyClusters(policies)
+	catchAllCountBySource := make(map[string]int)
+	for _, rp := range resolved {
+		if rp.policy != nil && len(rp.policy.Spec.Headers) == 0 {
+			catchAllCountBySource[rp.sourceCluster]++
+		}
+	}
 	out := make(map[string]PolicyClusterNames, len(resolved))
 	for _, rp := range resolved {
 		key := rp.policy.Namespace + "/" + rp.policy.Name
+		isMerged := len(rp.policy.Spec.Headers) == 0 && catchAllCountBySource[rp.sourceCluster] > 1
 		out[key] = PolicyClusterNames{
-			SourceCluster: rp.sourceCluster,
-			TargetCluster: rp.targetCluster,
+			SourceCluster:       rp.sourceCluster,
+			TargetCluster:       rp.targetCluster,
+			MergedCatchAllRoute: isMerged,
 		}
 	}
 	return out

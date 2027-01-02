@@ -146,6 +146,21 @@ spec:
                   - type
                   type: object
                 type: array
+              mergedCatchAllRoute:
+                description: |-
+                  MergedCatchAllRoute is true when this policy shares a catch-all Envoy route with another policy,
+                  so per-route X-Shadow-Session-ID header injection is intentionally suppressed to avoid misattribution.
+                type: boolean
+              resolvedShadowCluster:
+                description: |-
+                  ResolvedShadowCluster is the canonical Envoy cluster name assigned to TargetService by the operator.
+                  When multiple active policies share a targetService, this carries the disambiguated per-policy name.
+                  Cleared when mirrorPercentage is 0 or the policy is invalid/conflicting.
+                type: string
+              resolvedSourceCluster:
+                description: ResolvedSourceCluster is the canonical Envoy cluster
+                  name assigned to SourceService by the operator.
+                type: string
               totalRequestsMirrored:
                 format: int64
                 type: integer

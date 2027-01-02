@@ -21,6 +21,7 @@ from .circuit_breaker import (
     build_shadow_error_rate_query,
     build_shadow_sample_count_query,
     detect_shared_shadow_clusters,
+    get_canonical_shadow_cluster,
     half_open_probe_percentage,
     resolve_session_cluster_names,
 )
@@ -34,7 +35,7 @@ from .config import (
     STATE_FILE,
 )
 from .k8s_bridge import k8s_bridge
-from .security import refresh_tokens, validate_url_ssrf, verify_bearer_token
+from .security import pinned_http_get, refresh_tokens, validate_url_ssrf, verify_bearer_token
 from .state_store import (
     SessionStateStore,
     is_session_actively_mirroring,
@@ -83,20 +84,64 @@ def _is_watchdog_candidate(session: dict) -> bool:
     )
 
 
+def _sync_canonical_clusters_from_k8s(candidates: list[dict]) -> None:
+    """Refresh operator-owned ShadowPolicy.status cluster identities into session k8s_sync.
+
+    Python never writes to ShadowPolicy.status; it only mirrors Go's resolved cluster names
+    and mergedCatchAllRoute flag so circuit-breaker evaluation matches Envoy exactly.
+    """
+    live_policies = k8s_bridge.list_shadow_policies()
+    if live_policies is None:
+        return
+    with state_store._lock:
+        changed = False
+        for snap in candidates:
+            sid = snap["id"]
+            live = SESSIONS.get(sid)
+            if not live:
+                continue
+            crd_name = sid.replace("_", "-")
+            policy = live_policies.get(crd_name)
+            if policy is None:
+                continue
+            status = policy.get("status") if isinstance(policy.get("status"), dict) else {}
+            k8s_sync = dict(live.get("k8s_sync")) if isinstance(live.get("k8s_sync"), dict) else {}
+            new_src = str(status.get("resolvedSourceCluster") or "").strip()
+            new_tgt = str(status.get("resolvedShadowCluster") or "").strip()
+            new_merged = bool(status.get("mergedCatchAllRoute", False))
+            if (
+                k8s_sync.get("resolvedSourceCluster") != new_src
+                or k8s_sync.get("resolvedShadowCluster") != new_tgt
+                or k8s_sync.get("mergedCatchAllRoute") != new_merged
+                or k8s_sync.get("synced") is not True
+            ):
+                k8s_sync["synced"] = True
+                k8s_sync["crd_name"] = crd_name
+                k8s_sync["resolvedSourceCluster"] = new_src
+                k8s_sync["resolvedShadowCluster"] = new_tgt
+                k8s_sync["mergedCatchAllRoute"] = new_merged
+                live["k8s_sync"] = k8s_sync
+                changed = True
+        if changed:
+            save_state()
+
+
 async def circuit_breaker_watchdog():
     """Evaluate every ACTIVE, HALF_OPEN, and OPEN (auto-recover) session independently.
 
     Uses _watchdog_lock so overlapping runs cannot race or overwrite newer evaluations.
     Never holds state_store._lock during Prometheus or Kubernetes network calls.
-    When multiple sessions share a single shadow cluster (e.g. diferencia-service):
-      - Prefers session-scoped Diferencia telemetry (diferencia_candidate_responses_total).
-      - If unavailable, marks attribution_status="SHARED_CLUSTER_AMBIGUOUS" and refuses to
-        cross-trip unrelated sessions on unattributable cluster-level metrics.
+    Consumes canonical Go-operator status.resolvedShadowCluster identities when synced to K8s;
+    missing cluster identity fails safely as PENDING_CLUSTER_IDENTITY instead of guessing.
     """
     async with _watchdog_lock:
         candidates = [s for s in state_store.snapshot_sessions() if _is_watchdog_candidate(s)]
         if not candidates:
             return
+
+        # Pull latest canonical ShadowPolicy.status cluster names outside state_store._lock.
+        _sync_canonical_clusters_from_k8s(candidates)
+        candidates = [s for s in state_store.snapshot_sessions() if _is_watchdog_candidate(s)]
 
         shared_clusters = detect_shared_shadow_clusters(candidates)
 
@@ -105,11 +150,25 @@ async def circuit_breaker_watchdog():
         evaluations: dict[str, tuple[str, tuple[float, float] | None, tuple[float, float] | None, str, list[str], str]] = {}
         for snap in candidates:
             sid = snap["id"]
-            _, shad_cluster = resolve_session_cluster_names(snap)
-            if not shad_cluster:
+            shad_cluster, has_canonical = get_canonical_shadow_cluster(snap)
+            if not has_canonical or not shad_cluster:
+                evaluations[sid] = ("PENDING_IDENTITY", None, None, "PENDING_CLUSTER_IDENTITY", [], "")
                 continue
 
+            is_merged = bool((snap.get("k8s_sync") or {}).get("mergedCatchAllRoute", False))
             if shad_cluster in shared_clusters:
+                # On merged catch-all routes Envoy cannot inject per-session X-Shadow-Session-ID,
+                # so never fall back to Diferencia session_id="default" or shared cluster metrics.
+                if is_merged:
+                    evaluations[sid] = (
+                        "AMBIGUOUS",
+                        None,
+                        None,
+                        "SHARED_CLUSTER_AMBIGUOUS",
+                        shared_clusters[shad_cluster],
+                        shad_cluster,
+                    )
+                    continue
                 q_dif = build_diferencia_session_error_rate_query(snap, window="10s")
                 q_cnt = build_diferencia_session_sample_count_query(snap, window="10s")
                 err_sample = await prom_instant_sample_optional(q_dif) if q_dif else None
@@ -155,9 +214,25 @@ async def circuit_breaker_watchdog():
                 if not _is_watchdog_candidate(live):
                     continue
 
-                _, live_cluster = resolve_session_cluster_names(live)
+                if mode == "PENDING_IDENTITY":
+                    prev_cb = live.get("circuit_breaker")
+                    became_pending, cb_dict = circuit_breakers.mark_pending_identity(live, now_iso=now_iso)
+                    live["circuit_breaker"] = cb_dict
+                    if became_pending:
+                        emit_audit_event(
+                            "circuit_breaker.pending_cluster_identity",
+                            outcome="warning",
+                            actor="watchdog",
+                            resource=sid,
+                            details={"reason": "missing_status_resolvedShadowCluster"},
+                        )
+                    if prev_cb != cb_dict:
+                        changed_any = True
+                    continue
+
+                live_cluster, _ = get_canonical_shadow_cluster(live)
                 if live_cluster != snap_cluster:
-                    # Session target changed while Prometheus query was in flight; discard stale sample.
+                    # Session target or canonical cluster name changed while query was in flight; discard stale sample.
                     continue
 
                 if mode == "AMBIGUOUS":
@@ -286,7 +361,11 @@ async def circuit_breaker_watchdog():
                 for sid, res in k8s_updates.items():
                     live = SESSIONS.get(sid)
                     if live is not None:
-                        live["k8s_sync"] = res
+                        existing_sync = dict(live.get("k8s_sync")) if isinstance(live.get("k8s_sync"), dict) else {}
+                        # Merge upsert response without erasing operator-owned resolvedSourceCluster /
+                        # resolvedShadowCluster / mergedCatchAllRoute synced from ShadowPolicy.status.
+                        existing_sync.update(res)
+                        live["k8s_sync"] = existing_sync
                         updated_sync = True
                 if updated_sync:
                     save_state()
@@ -503,15 +582,16 @@ async def preflight_validation(req: PreflightRequest):
                     "resolved_ip": f"cluster-svc ({svc_name})",
                 }
         try:
-            # Strict TLS verification by default; redirects disabled to prevent SSRF bypasses.
-            async with httpx.AsyncClient(timeout=4.0, verify=PREFLIGHT_VERIFY_TLS, follow_redirects=False) as hc:
-                r = await hc.get(url)
-                return {
-                    "reachable": True,
-                    "status_code": r.status_code,
-                    "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
-                    "resolved_ip": ip,
-                }
+            # Connect directly to validated IP (prevents DNS rebinding TOCTOU) and block 3xx redirects.
+            r = await pinned_http_get(url, ip, timeout=4.0, verify_tls=PREFLIGHT_VERIFY_TLS)
+            return {
+                "reachable": True,
+                "status_code": r.status_code,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "resolved_ip": ip,
+            }
+        except HTTPException:
+            raise
         except Exception as exc:
             return {
                 "reachable": False,
@@ -612,7 +692,10 @@ async def apply_session(session_id: str):
         session["circuit_breaker"] = circuit_breakers.reset(session)
         session["prometheus_active"] = True
         session["grafana_url"] = build_grafana_url(session)
-        session["k8s_sync"] = k8s_result
+        existing_sync = dict(session.get("k8s_sync")) if isinstance(session.get("k8s_sync"), dict) else {}
+        if isinstance(k8s_result, dict):
+            existing_sync.update(k8s_result)
+        session["k8s_sync"] = existing_sync
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
         saved = state_store.put_session(session)
     emit_audit_event(
@@ -638,7 +721,9 @@ async def pause_session(session_id: str):
         session["circuit_breaker_active"] = False
         session["circuit_breaker"] = circuit_breakers.reset(session)
         session["prometheus_active"] = False
-        session["k8s_sync"] = k8s_result if isinstance(k8s_result, dict) else {"synced": True}
+        existing_sync = dict(session.get("k8s_sync")) if isinstance(session.get("k8s_sync"), dict) else {}
+        existing_sync.update(k8s_result if isinstance(k8s_result, dict) else {"synced": True})
+        session["k8s_sync"] = existing_sync
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
         saved = state_store.put_session(session)
     emit_audit_event("session.pause", resource=session_id)
