@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -90,15 +91,38 @@ func main() {
 		port = "8090"
 	}
 
+	httpSrv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           withCORS(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
 	log.Printf("ShadowCast API listening on :%s (Prometheus: %s)", port, promURL)
-	if err := http.ListenAndServe(":"+port, withCORS(mux)); err != nil {
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
 }
 
 func withCORS(next http.Handler) http.Handler {
+	rawOrigins := os.Getenv("CORS_ORIGINS")
+	if strings.TrimSpace(rawOrigins) == "" {
+		rawOrigins = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+	}
+	allowed := make(map[string]struct{})
+	for _, o := range strings.Split(rawOrigins, ",") {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		if _, ok := allowed[origin]; ok {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {

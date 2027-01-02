@@ -383,7 +383,6 @@ ShadowCast/
 │   ├── app/                     # config.py, k8s_bridge.py, main.py, security.py, telemetry.py
 │   ├── Dockerfile
 │   └── requirements.txt
-├── certs/                       # Sample TLS artifacts (do not reuse in production)
 ├── charts/shadowcast/           # Helm chart (CRDs, Envoy, Diferencia, Prometheus, Grafana dashboard)
 │   ├── dashboards/grafana-dashboard.json
 │   ├── templates/
@@ -607,12 +606,11 @@ bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
 
 - **Fail-closed production auth & rotation:** `backend/app/config.py` refuses to start in production mode without a strong `SHADOWCAST_API_TOKEN` (16+ chars, non-placeholder) and supports zero-downtime rotation via `SHADOWCAST_API_TOKEN_NEXT` or `SHADOWCAST_API_TOKENS`. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/TESTING.md](docs/TESTING.md).
 - **SSRF protection (`backend/app/security.py`):** Blocks `kubernetes.default*`, `localhost`, `metadata.google.internal`, loopback, link-local, and `169.254.169.254`, and validates `.svc.cluster.local`/`.svc` targets against the live cluster service list.
-- **Known hardening items for production (verify before external exposure):**
-  - `backend/app/main.py` currently sets `CORSMiddleware` with `allow_origins=["*"]`.
-  - Pre-flight probes in `backend/app/main.py` currently use `httpx.AsyncClient(timeout=4.0, verify=False)`.
-  - `GET /api/v1/prometheus/targets` and `GET /metrics` are unauthenticated so Prometheus can scrape them; keep them restricted to internal cluster/host networks.
-  - `certs/` contains sample TLS artifacts tracked in the repository — **do not reuse them in production**.
-- **Header stripping:** Envoy's static bootstrap strips `authorization` and `cookie` headers from routed requests.
+- **Hardened backend defaults:** `backend/app/main.py` enforces explicit `SHADOWCAST_CORS_ORIGINS` (no wildcard default), `backend/app/security.py` pins pre-flight HTTP probes to the validated IP with `verify=True` and `follow_redirects=False` (preventing DNS rebinding and redirect SSRF), and `TokenManager` persists SHA-256 revocation digests in production (`TOKEN_PERSISTENCE_REQUIRED=1`).
+- **Network-restricted scrape endpoints:** `GET /api/v1/prometheus/targets` and `GET /metrics` are unauthenticated so Prometheus can scrape them; keep them restricted to internal cluster/host networks.
+- **No tracked private keys / certificates:** Legacy dev certificates under `certs/` were removed from the Git index (see [docs/SECURITY.md](docs/SECURITY.md) for rotation and history-cleanup instructions). Generate fresh local mTLS certs outside the repo via `scripts/generate-dev-certs.sh`.
+- **Optional xDS mTLS:** Operator ↔ Envoy gRPC supports mutual TLS (`--xds-tls-enabled=true`, `envoy.xdsTls.enabled=true`) with strict `serverAuth`/`clientAuth` EKU, SAN/SNI, and expiry checks and no plaintext fallback.
+- **Header stripping:** Envoy routes strip `authorization` and `cookie` headers by default (`shadowcast.io/strip-auth`).
 - **Least-privilege launcher cleanup:** `scripts/shadowcast-app.sh` tracks exact PIDs/process groups and refuses to terminate unrelated processes.
 
 ---
@@ -646,11 +644,9 @@ bash -n scripts/shadowcast-app.sh scripts/generate-demo-traffic.sh
 
 The following items are **planned/suggested enhancements** (not yet implemented in the repository; see [PRD.md](PRD.md) for broader product context):
 
-- Persistent database backend (e.g., PostgreSQL or SurrealDB) replacing `backend/data/sessions.json`.
-- Session-scoped Prometheus labels / circuit-breaker isolation per `session_id` (currently the watchdog evaluates the aggregate `.*shadow.*` cluster error rate).
-- Strict TLS verification (`verify=True`) and DNS-rebinding-safe pinning for SSRF pre-flight probes.
-- Restricting CORS origins and adding RBAC / NetworkPolicies around `/metrics` and `/api/v1/prometheus/targets`.
+- Persistent database backend (e.g., PostgreSQL or SurrealDB) replacing `backend/data/sessions.json` for multi-replica HA deployments.
+- Automated TLS certificate hot-reload / rotation (cert-manager + Envoy SDS / file watcher) without restarting the operator or Envoy.
+- NetworkPolicies around control-plane `/metrics` and `/api/v1/prometheus/targets` in in-cluster deployments.
 - Updating `Dockerfile` builder base image from `golang:1.23` (`GOTOOLCHAIN=auto`) to `golang:1.26`.
-- Unifying static Envoy config (`envoy-config.yaml`) and dynamic ADS/xDS Envoy mode into a single Helm toggle.
 - Adding a standalone `LICENSE` file and real UI/Grafana screenshots to `docs/screenshots/`.
 - Automated GitOps canary promotion (Argo Rollouts / Flux) and multi-protocol shadowing (gRPC, WebSockets).

@@ -256,3 +256,17 @@ def test_timeout_and_invalid_json() -> None:
 
     with pytest.raises(ResponseParseError):
         _make_client(bad_json_handler).list_sessions()
+
+
+def test_reset_circuit_breaker() -> None:
+    seen: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={"id": "sc-1", "status": "ACTIVE", "circuit_breaker": {"state": "CLOSED"}})
+
+    client = _make_client(handler)
+    res = client.reset_circuit_breaker("sc-1")
+    assert seen == [("POST", "/api/v1/sessions/sc-1/circuit-breaker/reset")]
+    assert res["status"] == "ACTIVE"
+    client.close()

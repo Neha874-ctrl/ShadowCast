@@ -326,6 +326,14 @@ class ShadowCastClient:
             raise ResponseParseError("Unexpected pause session response shape.")
         return data
 
+    def reset_circuit_breaker(self, session_id: str) -> dict[str, Any]:
+        """POST /api/v1/sessions/{session_id}/circuit-breaker/reset."""
+        seg = self._encode_segment(session_id)
+        data = self._request("POST", f"/api/v1/sessions/{seg}/circuit-breaker/reset", timeout=15.0)
+        if not isinstance(data, dict):
+            raise ResponseParseError("Unexpected circuit-breaker reset response shape.")
+        return data
+
     def set_percent(self, session_id: str, mirror_percentage: int) -> dict[str, Any]:
         """PATCH /api/v1/sessions/{session_id}/percentage."""
         seg = self._encode_segment(session_id)

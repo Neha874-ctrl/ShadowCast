@@ -29,8 +29,8 @@ jobs:
 
       - name: Check for tracked private key files or hardcoded dev tokens
         run: |
-          if git ls-files | grep -E '\.(key|pem|p12|pfx|jks|csr|srl)$'; then
-            echo "ERROR: Tracked private key or ephemeral certificate artifact detected."
+          if git ls-files | grep -Ei '\.(key|pem|p12|pfx|jks|csr|srl|crt)$'; then
+            echo "ERROR: Tracked private key or certificate artifact detected."
             exit 1
           fi
           if git grep -n "sc-dev-token-change-in-prod" -- ':!backend/app/config.py' ':!backend/tests/' ':!.github/workflows/security.yml' ':!README.md'; then

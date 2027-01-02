@@ -1,0 +1,6 @@
+# Demonstrably fake test fixture (tok_...1234, len 19) used only in unit test
+# desktop-gtk/tests/test_api_client.py::test_load_config_valid_and_redacts_token
+# to verify secret masking. Not a real credential.
+# NOTE: Historical private keys (certs/ca.key, certs/server.key) are intentionally
+# NOT ignored here so scanners continue flagging them until Git history is rewritten.
+427dbe908c1fec687d8d7db0afd8b7bece48a2c1:desktop-gtk/tests/test_api_client.py:generic-api-key:75
