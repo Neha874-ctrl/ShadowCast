@@ -14,12 +14,35 @@ import (
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/genproto/googleapis/rpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	trafficv1alpha1 "github.com/neha874-ctrl/shadowcast/api/v1alpha1"
 )
+
+// inlineRouteConfig extracts the authoritative RouteConfiguration embedded in ingress_listener.
+func inlineRouteConfig(t *testing.T, snap cachev3.ResourceSnapshot) *route.RouteConfiguration {
+	t.Helper()
+	if len(snap.GetResources(resource.RouteType)) != 0 {
+		t.Fatalf("expected 0 standalone RouteType resources in inline route mode, got %d", len(snap.GetResources(resource.RouteType)))
+	}
+	lisRes, ok := snap.GetResources(resource.ListenerType)["ingress_listener"]
+	if !ok {
+		t.Fatalf("missing ingress_listener in snapshot")
+	}
+	lis := lisRes.(*listener.Listener)
+	var hcmConfig hcm.HttpConnectionManager
+	if err := lis.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcmConfig); err != nil {
+		t.Fatalf("failed to unmarshal HCM config: %v", err)
+	}
+	rc := hcmConfig.GetRouteConfig()
+	if rc == nil {
+		t.Fatalf("expected inline RouteConfig inside HCM, got nil")
+	}
+	return rc
+}
 
 func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
 	t.Setenv("DEFAULT_PRIMARY_SERVICE", "")
@@ -43,6 +66,9 @@ func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
 	if _, hasDiff := clusters["diferencia-service"]; hasDiff {
 		t.Fatalf("fallback snapshot must not depend on diferencia-service")
 	}
+	if err := snap.(*cachev3.Snapshot).Consistent(); err != nil {
+		t.Fatalf("baseline snapshot failed go-control-plane Consistent() check: %v", err)
+	}
 	if err := ValidateSnapshot(snap); err != nil {
 		t.Fatalf("baseline snapshot failed validation: %v", err)
 	}
@@ -56,7 +82,7 @@ func TestBuildSnapshot_ZeroPoliciesProducesSafeBaseline(t *testing.T) {
 		t.Fatalf("expected deterministic baseline snapshot, got ver=%s vs %s", ver, ver2)
 	}
 
-	rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+	rc := inlineRouteConfig(t, snap)
 	if len(rc.VirtualHosts) != 1 || rc.VirtualHosts[0].Name != "shadowcast_baseline_vh" {
 		t.Fatalf("expected shadowcast_baseline_vh, got %+v", rc.VirtualHosts)
 	}
@@ -101,8 +127,7 @@ func TestBuildSnapshot_K8sMode(t *testing.T) {
 		t.Errorf("unexpected primary address %s:%d", addr.Address, addr.GetPortValue())
 	}
 
-	routes := snapshot.GetResources(resource.RouteType)
-	routeCfg := routes["local_route"].(*route.RouteConfiguration)
+	routeCfg := inlineRouteConfig(t, snapshot)
 	if len(routeCfg.VirtualHosts) != 1 || routeCfg.VirtualHosts[0].Domains[0] != "*" {
 		t.Fatalf("single source policy should use wildcard vhost for localhost compat, got %+v", routeCfg.VirtualHosts)
 	}
@@ -192,7 +217,7 @@ func TestBuildMultiPolicySnapshot_IsolatesDistinctSourcesIntoVirtualHosts(t *tes
 		}
 	}
 
-	rc := snap1.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+	rc := inlineRouteConfig(t, snap1)
 	vhByName := make(map[string]*route.VirtualHost)
 	for _, vh := range rc.VirtualHosts {
 		if _, dup := vhByName[vh.Name]; dup {
@@ -251,7 +276,7 @@ func TestBuildMultiPolicySnapshot_SharedSourceAndCrossNamespaceIsolation(t *test
 		}
 	}
 
-	rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+	rc := inlineRouteConfig(t, snap)
 	for _, vh := range rc.VirtualHosts {
 		seenNames := make(map[string]bool)
 		for _, r := range vh.Routes {
@@ -354,7 +379,7 @@ func TestBuildMultiPolicySnapshot_DynamicMirrorPercentageProgression(t *testing.
 		if err != nil {
 			t.Fatalf("failed for mirrorPercentage=%d: %v", pct, err)
 		}
-		rc := snap.GetResources(resource.RouteType)["local_route"].(*route.RouteConfiguration)
+		rc := inlineRouteConfig(t, snap)
 		mirrors := rc.VirtualHosts[0].Routes[0].GetRoute().GetRequestMirrorPolicies()
 		clusters := snap.GetResources(resource.ClusterType)
 		if pct == 0 {

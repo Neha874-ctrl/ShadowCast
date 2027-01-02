@@ -1,8 +1,8 @@
-import json
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -13,6 +13,11 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from .audit import emit_audit_event
+from .circuit_breaker import (
+    CircuitBreakerRegistry,
+    build_shadow_error_rate_query,
+    resolve_session_cluster_names,
+)
 from .config import (
     CORS_ORIGINS,
     DIFERENCIA_METRICS_PATH,
@@ -24,76 +29,131 @@ from .config import (
 )
 from .k8s_bridge import k8s_bridge
 from .security import refresh_tokens, validate_url_ssrf, verify_bearer_token
+from .state_store import (
+    SessionStateStore,
+    is_session_actively_mirroring,
+    session_state_code,
+)
 from .telemetry import build_grafana_url, collect_session_metrics, prom_instant_query, prom_range_query
 
-# --- PERSISTENT SERVER-SIDE SESSION STORE ---
-def load_state() -> tuple[Dict[str, dict], List[dict]]:
-    if STATE_FILE.exists():
-        try:
-            raw = json.loads(STATE_FILE.read_text())
-            return raw.get("sessions", {}), raw.get("anomalies", [])
-        except Exception:
-            pass
-    return {}, []
+# --- PERSISTENT SERVER-SIDE SESSION STORE (atomic + locked + restart-reconciled) ---
+state_store = SessionStateStore(STATE_FILE)
+SESSIONS = state_store.sessions
+ANOMALIES = state_store.anomalies
+circuit_breakers = CircuitBreakerRegistry()
+for _s in state_store.snapshot_sessions():
+    circuit_breakers.sync_from_session(_s)
+
+
+def load_state() -> tuple[dict[str, dict], list[dict]]:
+    res = state_store.load()
+    for _sess in state_store.snapshot_sessions():
+        circuit_breakers.sync_from_session(_sess)
+    circuit_breakers.prune_missing(set(SESSIONS.keys()))
+    return res
 
 
 def save_state():
-    STATE_FILE.write_text(json.dumps({"sessions": SESSIONS, "anomalies": ANOMALIES[-500:]}, indent=2))
+    state_store.save()
 
 
-SESSIONS, ANOMALIES = load_state()
-
-# --- 5-SECOND BACKGROUND CIRCUIT BREAKER WATCHDOG ---
+# --- 5-SECOND BACKGROUND CIRCUIT BREAKER WATCHDOG (PER-SESSION ISOLATED) ---
 scheduler = AsyncIOScheduler()
 
 
 async def circuit_breaker_watchdog():
-    active = [s for s in SESSIONS.values() if s["status"] == "ACTIVE"]
-    if not active:
+    """Evaluate every ACTIVE and OPEN (auto-recover) session independently using its own shadow cluster."""
+    candidates = [
+        s for s in state_store.snapshot_sessions()
+        if is_session_actively_mirroring(s)
+        or (s.get("status") == "CIRCUIT_BREAKER_TRIPPED" and s.get("circuit_breaker_auto_recover", False))
+    ]
+    if not candidates:
         return
 
-    err_query = (
-        'sum(rate(envoy_cluster_upstream_rq_xx{envoy_cluster_name=~".*(shadow|diferencia).*",envoy_response_code_class="5"}[10s]))'
-        ' / clamp_min(sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*(shadow|diferencia).*"}[10s])), 0.001)'
-    )
-    err_rate = await prom_instant_query(err_query)
+    # Query each session's own shadow cluster outside state_store._lock so slow HTTP calls never block API writes.
+    err_rates: dict[str, float] = {}
+    for snap in candidates:
+        q = build_shadow_error_rate_query(snap, window="10s")
+        if not q:
+            continue
+        err_rates[snap["id"]] = await prom_instant_query(q)
 
-    tripped_any = False
-    for s in active:
-        if err_rate > s.get("circuit_breaker_threshold", 0.20):
-            k8s_bridge.upsert_shadow_policy(s, 0)
-            s["status"] = "CIRCUIT_BREAKER_TRIPPED"
-            s["circuit_breaker_active"] = True
-            s["prometheus_active"] = False
-            ANOMALIES.append({
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "session_id": s["id"],
-                "type": "CIRCUIT_BREAKER_TRIP",
-                "shadow_5xx_rate": round(err_rate * 100, 2),
-                "details": f"Shadow 5xx rate ({round(err_rate * 100, 1)}%) exceeded threshold. Mirroring auto-zeroed.",
-            })
-            emit_audit_event(
-                "circuit_breaker.trip",
-                outcome="triggered",
-                actor="watchdog",
-                resource=s["id"],
-                details={"shadow_5xx_rate_pct": round(err_rate * 100, 2), "threshold": s.get("circuit_breaker_threshold", 0.20)},
-            )
-            tripped_any = True
+    changed_any = False
+    with state_store._lock:
+        for sid, err_rate in err_rates.items():
+            live = SESSIONS.get(sid)
+            if not live:
+                circuit_breakers.remove(sid)
+                continue
+            if not is_session_actively_mirroring(live) and not (
+                live.get("status") == "CIRCUIT_BREAKER_TRIPPED" and live.get("circuit_breaker_auto_recover", False)
+            ):
+                continue
 
-    if tripped_any:
-        save_state()
+            transition, cb_dict = circuit_breakers.evaluate(live, err_rate)
+            prev_cb = live.get("circuit_breaker")
+            live["circuit_breaker"] = cb_dict
+
+            if transition == "TRIPPED":
+                k8s_bridge.upsert_shadow_policy(live, 0)
+                live["status"] = "CIRCUIT_BREAKER_TRIPPED"
+                live["circuit_breaker_active"] = True
+                live["prometheus_active"] = False
+                live["updated_at"] = datetime.now(timezone.utc).isoformat()
+                ANOMALIES.append({
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "session_id": sid,
+                    "type": "CIRCUIT_BREAKER_TRIP",
+                    "shadow_5xx_rate": round(err_rate * 100, 2),
+                    "details": f"Shadow 5xx rate ({round(err_rate * 100, 1)}%) exceeded threshold. Mirroring auto-zeroed.",
+                })
+                emit_audit_event(
+                    "circuit_breaker.trip",
+                    outcome="triggered",
+                    actor="watchdog",
+                    resource=sid,
+                    details={"shadow_5xx_rate_pct": round(err_rate * 100, 2), "threshold": cb_dict["threshold"]},
+                )
+                changed_any = True
+            elif transition == "RECOVERED":
+                k8s_bridge.upsert_shadow_policy(live, live.get("mirror_percentage", 0))
+                live["status"] = "ACTIVE"
+                live["circuit_breaker_active"] = False
+                live["prometheus_active"] = True
+                live["updated_at"] = datetime.now(timezone.utc).isoformat()
+                emit_audit_event(
+                    "circuit_breaker.recover",
+                    outcome="recovered",
+                    actor="watchdog",
+                    resource=sid,
+                    details={"shadow_5xx_rate_pct": round(err_rate * 100, 2)},
+                )
+                changed_any = True
+            elif prev_cb != cb_dict:
+                changed_any = True
+
+        if changed_any:
+            save_state()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Fail closed on missing/weak/default production credentials before serving traffic.
     tokens = refresh_tokens()
+    reconcile_summary = state_store.reconcile_with_k8s(k8s_bridge.list_shadow_policies())
+    for _sess in state_store.snapshot_sessions():
+        circuit_breakers.sync_from_session(_sess)
+    circuit_breakers.prune_missing(set(SESSIONS.keys()))
     emit_audit_event(
         "config.startup_validation",
         outcome="success",
         actor="system",
-        details={"token_count": len(tokens), "preflight_verify_tls": PREFLIGHT_VERIFY_TLS},
+        details={
+            "token_count": len(tokens),
+            "preflight_verify_tls": PREFLIGHT_VERIFY_TLS,
+            "restart_reconcile": reconcile_summary,
+        },
     )
     if not scheduler.running:
         scheduler.add_job(circuit_breaker_watchdog, "interval", seconds=5, id="circuit-breaker-watchdog", replace_existing=True)
@@ -130,6 +190,8 @@ class SessionCreateRequest(BaseModel):
     inject_shadow_header: bool = True
     strip_auth_headers: bool = True
     circuit_breaker_threshold: float = Field(default=0.20, ge=0.01, le=1.0)
+    circuit_breaker_cooldown_seconds: float = Field(default=30.0, ge=0.0, le=3600.0)
+    circuit_breaker_auto_recover: bool = False
 
 
 class SessionUpdatePercentRequest(BaseModel):
@@ -139,10 +201,12 @@ class SessionUpdatePercentRequest(BaseModel):
 # --- PUBLIC INFRASTRUCTURE ENDPOINTS (restrict via NetworkPolicy/private bind) ---
 @app.get("/healthz")
 async def healthz():
+    sessions = state_store.snapshot_sessions()
     return {
         "status": "ok",
         "k8s_connected": k8s_bridge.connected,
-        "active_sessions": sum(1 for s in SESSIONS.values() if s["status"] == "ACTIVE"),
+        "active_sessions": sum(1 for s in sessions if is_session_actively_mirroring(s)),
+        **state_store.health_metadata(),
     }
 
 
@@ -151,14 +215,7 @@ def _prom_escape(value: str) -> str:
 
 
 def _session_state_code(session: dict) -> int:
-    status = str(session.get("status", "")).upper()
-    if status == "ACTIVE":
-        return 1
-    if status == "PAUSED":
-        return 2
-    if status == "CIRCUIT_BREAKER_TRIPPED" or session.get("circuit_breaker_active"):
-        return 3
-    return 0
+    return session_state_code(session)
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
@@ -176,7 +233,7 @@ async def control_plane_metrics():
         "# HELP shadowcast_session_circuit_breaker_threshold Configured 5xx error ratio threshold",
         "# TYPE shadowcast_session_circuit_breaker_threshold gauge",
     ]
-    for s in SESSIONS.values():
+    for s in state_store.snapshot_sessions():
         pri_host = urlparse(s["primary_url"]).netloc
         shad_host = urlparse(s["shadow_url"]).netloc
         labels = (
@@ -209,10 +266,11 @@ async def prometheus_http_sd():
 
     Emits separate target groups for Envoy (/stats/prometheus) and Diferencia (/metrics)
     so Prometheus scrapes the correct metrics path for each exporter without credentials.
+    Uses canonical is_session_actively_mirroring() so HTTP SD and /metrics never diverge.
     """
     targets = []
-    for s in SESSIONS.values():
-        if s["status"] == "ACTIVE":
+    for s in state_store.snapshot_sessions():
+        if is_session_actively_mirroring(s):
             common_labels = {
                 "job": "shadowcast-active-sessions",
                 "session_id": s["id"],
@@ -305,52 +363,54 @@ async def create_session(req: SessionCreateRequest):
     validate_url_ssrf(str(req.primary_url))
     validate_url_ssrf(str(req.shadow_url))
 
-    slug = "".join(c if c.isalnum() else "-" for c in req.name.lower()).strip("-")
-    session_id = f"sc-{slug}-{int(time.time())}"
-    session = {
-        "id": session_id,
-        "workspace": req.workspace,
-        "name": req.name,
-        "primary_url": str(req.primary_url),
-        "shadow_url": str(req.shadow_url),
-        "mirror_percentage": req.mirror_percentage,
-        "inject_shadow_header": req.inject_shadow_header,
-        "strip_auth_headers": req.strip_auth_headers,
-        "circuit_breaker_threshold": req.circuit_breaker_threshold,
-        "circuit_breaker_active": False,
-        "status": "INITIALIZED",
-        "prometheus_active": False,
-        "grafana_url": None,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    SESSIONS[session_id] = session
-    save_state()
+    slug = "".join(c if c.isalnum() else "-" for c in req.name.lower()).strip("-") or "session"
+    with state_store._lock:
+        session_id = f"sc-{slug}-{int(time.time())}"
+        if session_id in SESSIONS:
+            session_id = f"{session_id}-{uuid.uuid4().hex[:6]}"
+        session = {
+            "id": session_id,
+            "workspace": req.workspace,
+            "name": req.name,
+            "primary_url": str(req.primary_url),
+            "shadow_url": str(req.shadow_url),
+            "mirror_percentage": req.mirror_percentage,
+            "inject_shadow_header": req.inject_shadow_header,
+            "strip_auth_headers": req.strip_auth_headers,
+            "circuit_breaker_threshold": req.circuit_breaker_threshold,
+            "circuit_breaker_cooldown_seconds": req.circuit_breaker_cooldown_seconds,
+            "circuit_breaker_auto_recover": req.circuit_breaker_auto_recover,
+            "circuit_breaker_active": False,
+            "status": "INITIALIZED",
+            "prometheus_active": False,
+            "grafana_url": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        saved = state_store.put_session(session)
+        circuit_breakers.sync_from_session(saved)
     emit_audit_event(
         "session.create",
         resource=session_id,
         details={"workspace": req.workspace, "mirror_percentage": req.mirror_percentage},
     )
-    return session
+    return saved
 
 
 @app.get("/api/v1/sessions", dependencies=[Depends(verify_bearer_token)])
 async def list_sessions():
     result = []
-    for session in SESSIONS.values():
+    for session in state_store.snapshot_sessions():
         if session.get("grafana_url"):
-            copy = dict(session)
-            copy["grafana_url"] = build_grafana_url(session)
-            result.append(copy)
-        else:
-            result.append(session)
+            session["grafana_url"] = build_grafana_url(session)
+        result.append(session)
     return result
 
 
 @app.get("/api/v1/sessions/{session_id}", dependencies=[Depends(verify_bearer_token)])
 async def get_session(session_id: str):
-    if session_id not in SESSIONS:
+    session = state_store.get_session_copy(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    session = SESSIONS[session_id]
     if session.get("grafana_url"):
         session["grafana_url"] = build_grafana_url(session)
     return session
@@ -358,91 +418,100 @@ async def get_session(session_id: str):
 
 @app.post("/api/v1/sessions/{session_id}/apply", dependencies=[Depends(verify_bearer_token)])
 async def apply_session(session_id: str):
-    session = SESSIONS.get(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    with state_store._lock:
+        session = SESSIONS.get(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
 
-    k8s_result = k8s_bridge.upsert_shadow_policy(session, session["mirror_percentage"])
-    session["status"] = "ACTIVE"
-    session["circuit_breaker_active"] = False
-    session["prometheus_active"] = True
-    session["grafana_url"] = build_grafana_url(session)
-    session["k8s_sync"] = k8s_result
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    save_state()
+        k8s_result = k8s_bridge.upsert_shadow_policy(session, session["mirror_percentage"])
+        session["status"] = "ACTIVE"
+        session["circuit_breaker_active"] = False
+        session["circuit_breaker"] = circuit_breakers.reset(session)
+        session["prometheus_active"] = True
+        session["grafana_url"] = build_grafana_url(session)
+        session["k8s_sync"] = k8s_result
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        saved = state_store.put_session(session)
     emit_audit_event(
         "session.apply",
         resource=session_id,
-        details={"mirror_percentage": session["mirror_percentage"], "k8s_synced": k8s_result.get("synced", False)},
+        details={"mirror_percentage": saved["mirror_percentage"], "k8s_synced": k8s_result.get("synced", False)},
     )
-    return session
+    return saved
 
 
 @app.post("/api/v1/sessions/{session_id}/pause", dependencies=[Depends(verify_bearer_token)])
 async def pause_session(session_id: str):
-    session = SESSIONS.get(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    with state_store._lock:
+        session = SESSIONS.get(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
 
-    k8s_bridge.upsert_shadow_policy(session, 0)
-    session["status"] = "PAUSED"
-    session["prometheus_active"] = False
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    save_state()
+        k8s_bridge.upsert_shadow_policy(session, 0)
+        session["status"] = "PAUSED"
+        session["circuit_breaker_active"] = False
+        session["circuit_breaker"] = circuit_breakers.reset(session)
+        session["prometheus_active"] = False
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        saved = state_store.put_session(session)
     emit_audit_event("session.pause", resource=session_id)
-    return session
+    return saved
 
 
 @app.patch("/api/v1/sessions/{session_id}/percentage", dependencies=[Depends(verify_bearer_token)])
 async def update_mirror_percentage(session_id: str, req: SessionUpdatePercentRequest):
-    session = SESSIONS.get(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+    with state_store._lock:
+        session = SESSIONS.get(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
 
-    prev = session.get("mirror_percentage")
-    session["mirror_percentage"] = req.mirror_percentage
-    if session["status"] == "ACTIVE":
-        k8s_bridge.upsert_shadow_policy(session, req.mirror_percentage)
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    save_state()
+        prev = session.get("mirror_percentage")
+        session["mirror_percentage"] = req.mirror_percentage
+        if is_session_actively_mirroring(session):
+            k8s_bridge.upsert_shadow_policy(session, req.mirror_percentage)
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        saved = state_store.put_session(session)
     emit_audit_event(
         "session.update_percentage",
         resource=session_id,
         details={"previous_percentage": prev, "mirror_percentage": req.mirror_percentage},
     )
-    return session
+    return saved
 
 
 @app.delete("/api/v1/sessions/{session_id}", dependencies=[Depends(verify_bearer_token)])
 async def delete_session(session_id: str):
-    if session_id not in SESSIONS:
-        raise HTTPException(status_code=404, detail="Session not found")
-    k8s_bridge.delete_shadow_policy(session_id)
-    del SESSIONS[session_id]
-    save_state()
+    with state_store._lock:
+        if session_id not in SESSIONS:
+            raise HTTPException(status_code=404, detail="Session not found")
+        k8s_bridge.delete_shadow_policy(session_id)
+        circuit_breakers.remove(session_id)
+        state_store.delete_session(session_id)
     emit_audit_event("session.delete", resource=session_id)
     return {"deleted": True, "session_id": session_id}
 
 
 @app.get("/api/v1/sessions/{session_id}/metrics", dependencies=[Depends(verify_bearer_token)])
 async def get_session_metrics(session_id: str, window: int = 300):
-    session = SESSIONS.get(session_id)
-    if not session:
+    session = state_store.get_session_copy(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return await collect_session_metrics(session, window_sec=window)
 
 
 @app.get("/api/v1/sessions/{session_id}/timeseries", dependencies=[Depends(verify_bearer_token)])
 async def get_session_timeseries(session_id: str, minutes: int = 15):
-    if session_id not in SESSIONS:
+    session = state_store.get_session_copy(session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    pri_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name!~".*(shadow|diferencia).*"}[1m]))', minutes)
-    shad_series = await prom_range_query('sum(rate(envoy_cluster_upstream_rq_total{envoy_cluster_name=~".*(shadow|diferencia).*"}[1m]))', minutes)
+    pri_cluster, shad_cluster = resolve_session_cluster_names(session)
+    pri_sel = f'envoy_cluster_name="{pri_cluster}"' if pri_cluster else 'envoy_cluster_name!~".*(shadow|diferencia).*"'
+    shad_sel = f'envoy_cluster_name="{shad_cluster}"' if shad_cluster else 'envoy_cluster_name=~".*(shadow|diferencia).*"'
+    pri_series = await prom_range_query(f'sum(rate(envoy_cluster_upstream_rq_total{{{pri_sel}}}[1m]))', minutes)
+    shad_series = await prom_range_query(f'sum(rate(envoy_cluster_upstream_rq_total{{{shad_sel}}}[1m]))', minutes)
     return {"session_id": session_id, "primary_rps": pri_series, "shadow_rps": shad_series}
 
 
 @app.get("/api/v1/anomalies", dependencies=[Depends(verify_bearer_token)])
 async def list_anomalies(session_id: Optional[str] = None):
-    if session_id:
-        return [a for a in ANOMALIES if a.get("session_id") == session_id]
-    return ANOMALIES[-100:]
+    return state_store.snapshot_anomalies(session_id=session_id, limit=100)

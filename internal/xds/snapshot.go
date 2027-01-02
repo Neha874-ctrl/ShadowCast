@@ -384,12 +384,15 @@ func BuildMultiPolicySnapshotWithOptions(version string, policies []*trafficv1al
 		map[resource.Type][]types.Resource{
 			resource.EndpointType: {},
 			resource.ClusterType:  clusters,
-			resource.RouteType:    {routeConfig},
+			resource.RouteType:    {},
 			resource.ListenerType: {listener},
 		},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create snapshot: %w", err)
+	}
+	if err := snapshot.Consistent(); err != nil {
+		return nil, fmt.Errorf("generated multi-policy snapshot failed consistency check: %w", err)
 	}
 	if err := ValidateSnapshot(snapshot); err != nil {
 		return nil, fmt.Errorf("generated multi-policy snapshot failed validation: %w", err)
@@ -435,12 +438,15 @@ func BuildFallbackSnapshotWithOptions(version string, opts SnapshotOptions) (cac
 		map[resource.Type][]types.Resource{
 			resource.EndpointType: {},
 			resource.ClusterType:  clusters,
-			resource.RouteType:    {routeConfig},
+			resource.RouteType:    {},
 			resource.ListenerType: {listener},
 		},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fallback snapshot: %w", err)
+	}
+	if err := snapshot.Consistent(); err != nil {
+		return nil, fmt.Errorf("generated fallback snapshot failed consistency check: %w", err)
 	}
 	if err := ValidateSnapshot(snapshot); err != nil {
 		return nil, fmt.Errorf("generated fallback snapshot failed validation: %w", err)

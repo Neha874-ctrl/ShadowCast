@@ -127,7 +127,6 @@ func (r *ShadowPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		existing, getErr := r.SnapshotCache.GetSnapshot(TargetNodeID)
 		needsUpdate := getErr != nil || existing == nil ||
 			existing.GetVersion(resource.ClusterType) != version ||
-			existing.GetVersion(resource.RouteType) != version ||
 			existing.GetVersion(resource.ListenerType) != version
 		if needsUpdate {
 			if err := r.SnapshotCache.SetSnapshot(ctx, TargetNodeID, snapshot); err != nil {

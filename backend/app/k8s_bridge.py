@@ -92,6 +92,26 @@ class K8sShadowBridge:
                 raise
         return {"synced": True, "crd_name": crd_name, "sourceService": src_svc, "targetService": tgt_svc}
 
+    def list_shadow_policies(self) -> dict[str, dict] | None:
+        """Return live ShadowPolicy CRs keyed by metadata.name, or None if unavailable."""
+        if not self.custom_api:
+            return None
+        try:
+            resp = self.custom_api.list_namespaced_custom_object(
+                group="traffic.shadowcast.io",
+                version="v1alpha1",
+                namespace=K8S_NAMESPACE,
+                plural="shadowpolicies",
+            )
+            items = resp.get("items", []) if isinstance(resp, dict) else []
+            return {
+                str(item["metadata"]["name"]): item
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("metadata"), dict) and item["metadata"].get("name")
+            }
+        except Exception:
+            return None
+
     def delete_shadow_policy(self, session_id: str) -> None:
         if not self.custom_api:
             return

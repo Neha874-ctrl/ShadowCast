@@ -27,6 +27,14 @@ envoy:
   adminPort: 9901
   xdsAddress: "172.18.0.1"
   xdsPort: 18000
+  # Optional mutual TLS (mTLS) between Envoy and the xDS control-plane gRPC server.
+  # Disabled by default to preserve compatibility with existing plaintext Kind deployments.
+  xdsTls:
+    enabled: false
+    # Name of a Kubernetes Secret containing tls.crt, tls.key, and ca.crt.
+    existingSecret: ""
+    mountPath: "/etc/envoy/xds-tls"
+    sni: "shadowcast-xds"
   # Bind Envoy admin interface strictly to ClusterIP/localhost via NetworkPolicy (see security values).
   adminBindAddress: "0.0.0.0"
 

@@ -76,24 +76,30 @@ def build_grafana_url(session: dict) -> str:
 
 async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
     w = f"{window_sec}s"
-    pri_rps = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_total{{envoy_cluster_name!~".*(shadow|diferencia).*"}}[{w}]))')
-    shad_rps = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_total{{envoy_cluster_name=~".*(shadow|diferencia).*"}}[{w}]))')
+    pri_cluster, shad_cluster = _resolve_envoy_clusters(session)
+    # Scope queries strictly to THIS session's own primary/shadow Envoy clusters
+    # so concurrent sessions never aggregate each other's traffic or error rates.
+    pri_selector = f'envoy_cluster_name="{pri_cluster}"' if pri_cluster else 'envoy_cluster_name!~".*(shadow|diferencia).*"'
+    shad_selector = f'envoy_cluster_name="{shad_cluster}"' if shad_cluster else 'envoy_cluster_name=~".*(shadow|diferencia).*"'
 
-    pri_2xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{envoy_cluster_name!~".*(shadow|diferencia).*",envoy_response_code_class="2"}}[{w}]))')
-    shad_2xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{envoy_cluster_name=~".*(shadow|diferencia).*",envoy_response_code_class="2"}}[{w}]))')
-    shad_5xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{envoy_cluster_name=~".*(shadow|diferencia).*",envoy_response_code_class="5"}}[{w}]))')
+    pri_rps = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_total{{{pri_selector}}}[{w}]))')
+    shad_rps = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_total{{{shad_selector}}}[{w}]))')
+
+    pri_2xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{{pri_selector},envoy_response_code_class="2"}}[{w}]))')
+    shad_2xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{{shad_selector},envoy_response_code_class="2"}}[{w}]))')
+    shad_5xx = await prom_instant_query(f'sum(rate(envoy_cluster_upstream_rq_xx{{{shad_selector},envoy_response_code_class="5"}}[{w}]))')
 
     pri_pass = round((pri_2xx / pri_rps) * 100, 2) if pri_rps > 0 else 100.0
     shad_pass = round((shad_2xx / shad_rps) * 100, 2) if shad_rps > 0 else 100.0
     shad_err_rate = round((shad_5xx / shad_rps), 4) if shad_rps > 0 else 0.0
 
-    pri_p50 = await prom_instant_query(f'histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name!~".*(shadow|diferencia).*"}}[{w}])) by (le))')
-    pri_p95 = await prom_instant_query(f'histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name!~".*(shadow|diferencia).*"}}[{w}])) by (le))')
-    pri_p99 = await prom_instant_query(f'histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name!~".*(shadow|diferencia).*"}}[{w}])) by (le))')
+    pri_p50 = await prom_instant_query(f'histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{pri_selector}}}[{w}])) by (le))')
+    pri_p95 = await prom_instant_query(f'histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{pri_selector}}}[{w}])) by (le))')
+    pri_p99 = await prom_instant_query(f'histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{pri_selector}}}[{w}])) by (le))')
 
-    shad_p50 = await prom_instant_query(f'histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name=~".*(shadow|diferencia).*"}}[{w}])) by (le))')
-    shad_p95 = await prom_instant_query(f'histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name=~".*(shadow|diferencia).*"}}[{w}])) by (le))')
-    shad_p99 = await prom_instant_query(f'histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{{envoy_cluster_name=~".*(shadow|diferencia).*"}}[{w}])) by (le))')
+    shad_p50 = await prom_instant_query(f'histogram_quantile(0.50, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{shad_selector}}}[{w}])) by (le))')
+    shad_p95 = await prom_instant_query(f'histogram_quantile(0.95, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{shad_selector}}}[{w}])) by (le))')
+    shad_p99 = await prom_instant_query(f'histogram_quantile(0.99, sum(rate(envoy_cluster_upstream_rq_time_bucket{{{shad_selector}}}[{w}])) by (le))')
 
     mismatches = await prom_instant_query(f'sum(rate(diferencia_mismatches_total[{w}]))')
 

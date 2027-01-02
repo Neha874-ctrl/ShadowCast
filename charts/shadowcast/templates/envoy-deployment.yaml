@@ -38,6 +38,11 @@ spec:
         - name: envoy-config-val
           mountPath: /etc/envoy
           readOnly: true
+{{- if and .Values.envoy.xdsTls .Values.envoy.xdsTls.enabled }}
+        - name: envoy-xds-tls
+          mountPath: {{ default "/etc/envoy/xds-tls" .Values.envoy.xdsTls.mountPath | quote }}
+          readOnly: true
+{{- end }}
         securityContext:
           runAsNonRoot: true
           runAsUser: 101
@@ -73,3 +78,16 @@ spec:
           items:
           - key: envoy-bootstrap.yaml
             path: envoy.yaml
+{{- if and .Values.envoy.xdsTls .Values.envoy.xdsTls.enabled }}
+      - name: envoy-xds-tls
+        secret:
+          secretName: {{ required "envoy.xdsTls.existingSecret is required when envoy.xdsTls.enabled is true" .Values.envoy.xdsTls.existingSecret | quote }}
+          defaultMode: 0400
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+          - key: ca.crt
+            path: ca.crt
+{{- end }}

@@ -43,6 +43,26 @@ data:
               "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
               explicit_http_config:
                 http2_protocol_options: {}
+{{- if and .Values.envoy.xdsTls .Values.envoy.xdsTls.enabled }}
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+              sni: {{ required "envoy.xdsTls.sni is required when envoy.xdsTls.enabled is true" .Values.envoy.xdsTls.sni | quote }}
+              common_tls_context:
+                tls_certificates:
+                  - certificate_chain:
+                      filename: {{ printf "%s/tls.crt" (default "/etc/envoy/xds-tls" .Values.envoy.xdsTls.mountPath) | quote }}
+                    private_key:
+                      filename: {{ printf "%s/tls.key" (default "/etc/envoy/xds-tls" .Values.envoy.xdsTls.mountPath) | quote }}
+                validation_context:
+                  trusted_ca:
+                    filename: {{ printf "%s/ca.crt" (default "/etc/envoy/xds-tls" .Values.envoy.xdsTls.mountPath) | quote }}
+                  match_typed_subject_alt_names:
+                    - san_type: DNS
+                      matcher:
+                        exact: {{ .Values.envoy.xdsTls.sni | quote }}
+{{- end }}
           load_assignment:
             cluster_name: xds_cluster
             endpoints:

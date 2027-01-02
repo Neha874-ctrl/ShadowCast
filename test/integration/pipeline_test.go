@@ -16,7 +16,8 @@ import (
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -123,28 +124,40 @@ func fetchADSResources(t *testing.T, ctx context.Context, addr string) ([]string
 		clusters = append(clusters, c.GetName())
 	}
 
-	// Fetch Routes
-	if err := cStream.Send(&discoveryv3.DiscoveryRequest{Node: node, TypeUrl: resourcev3.RouteType}); err != nil {
-		t.Fatalf("failed to send RDS request: %v", err)
+	// Fetch Listeners (authoritative inline RouteConfig inside HttpConnectionManager)
+	if err := cStream.Send(&discoveryv3.DiscoveryRequest{Node: node, TypeUrl: resourcev3.ListenerType}); err != nil {
+		t.Fatalf("failed to send LDS request: %v", err)
 	}
-	rResp, err := cStream.Recv()
+	lResp, err := cStream.Recv()
 	if err != nil {
-		t.Fatalf("failed to receive RDS response: %v", err)
+		t.Fatalf("failed to receive LDS response: %v", err)
 	}
 	mirrors := make(map[string]map[string]uint32)
-	for _, anyRes := range rResp.GetResources() {
-		var rc routev3.RouteConfiguration
-		if err := anyRes.UnmarshalTo(&rc); err != nil {
-			t.Fatalf("failed to unmarshal route config: %v", err)
+	for _, anyRes := range lResp.GetResources() {
+		var lis listenerv3.Listener
+		if err := anyRes.UnmarshalTo(&lis); err != nil {
+			t.Fatalf("failed to unmarshal listener: %v", err)
 		}
-		for _, vh := range rc.GetVirtualHosts() {
-			for _, rt := range vh.GetRoutes() {
-				src := rt.GetRoute().GetCluster()
-				for _, mp := range rt.GetRoute().GetRequestMirrorPolicies() {
-					if _, ok := mirrors[src]; !ok {
-						mirrors[src] = make(map[string]uint32)
+		for _, fc := range lis.GetFilterChains() {
+			for _, f := range fc.GetFilters() {
+				var hcmCfg hcmv3.HttpConnectionManager
+				if err := f.GetTypedConfig().UnmarshalTo(&hcmCfg); err != nil {
+					t.Fatalf("failed to unmarshal HCM config: %v", err)
+				}
+				rc := hcmCfg.GetRouteConfig()
+				if rc == nil {
+					continue
+				}
+				for _, vh := range rc.GetVirtualHosts() {
+					for _, rt := range vh.GetRoutes() {
+						src := rt.GetRoute().GetCluster()
+						for _, mp := range rt.GetRoute().GetRequestMirrorPolicies() {
+							if _, ok := mirrors[src]; !ok {
+								mirrors[src] = make(map[string]uint32)
+							}
+							mirrors[src][mp.GetCluster()] = mp.GetRuntimeFraction().GetDefaultValue().GetNumerator()
+						}
 					}
-					mirrors[src][mp.GetCluster()] = mp.GetRuntimeFraction().GetDefaultValue().GetNumerator()
 				}
 			}
 		}

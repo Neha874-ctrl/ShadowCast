@@ -65,6 +65,8 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var xdsPort int
+	var xdsTLSEnabled bool
+	var xdsTLSCert, xdsTLSKey, xdsTLSCA string
 	var envoyAdminURL string
 	var prometheusURL string
 	var mirrorStatsInterval time.Duration
@@ -75,6 +77,11 @@ func main() {
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.IntVar(&xdsPort, "xds-port", 18000, "The port the Envoy xDS v3 gRPC server binds to.")
+	flag.BoolVar(&xdsTLSEnabled, "xds-tls-enabled", os.Getenv("XDS_TLS_ENABLED") == "true" || os.Getenv("XDS_TLS_ENABLED") == "1",
+		"Enable optional mutual TLS (mTLS) for the Envoy xDS gRPC server.")
+	flag.StringVar(&xdsTLSCert, "xds-tls-cert", os.Getenv("XDS_TLS_CERT"), "Path to xDS server TLS certificate PEM (required when --xds-tls-enabled).")
+	flag.StringVar(&xdsTLSKey, "xds-tls-key", os.Getenv("XDS_TLS_KEY"), "Path to xDS server TLS private key PEM (required when --xds-tls-enabled).")
+	flag.StringVar(&xdsTLSCA, "xds-tls-ca", os.Getenv("XDS_TLS_CA"), "Path to trusted client CA PEM (required when --xds-tls-enabled).")
 	flag.StringVar(&envoyAdminURL, "envoy-admin-url", os.Getenv("ENVOY_ADMIN_URL"),
 		"Optional Envoy admin URL (e.g. http://127.0.0.1:9901) used to verify /config_dump sync.")
 	flag.StringVar(&prometheusURL, "prometheus-url", os.Getenv("PROMETHEUS_URL"),
@@ -232,9 +239,15 @@ func main() {
 	}
 	setupLog.Info("Seeded baseline xDS snapshot", "nodeID", controller.TargetNodeID, "version", baselineVer)
 
-	// Run xDS gRPC Server in background
+	// Run xDS gRPC Server in background (plaintext by default; strict mTLS when enabled)
+	xdsTLSCfg := &xds.TLSConfig{
+		Enabled:  xdsTLSEnabled,
+		CertFile: xdsTLSCert,
+		KeyFile:  xdsTLSKey,
+		CAFile:   xdsTLSCA,
+	}
 	go func() {
-		if err := xds.RunServerWithCallbacks(ctx, snapshotCache, xdsPort, xdsTracker); err != nil {
+		if err := xds.RunServerWithOptions(ctx, snapshotCache, xdsPort, xdsTracker, xdsTLSCfg); err != nil {
 			setupLog.Error(err, "Failed to run xDS gRPC server")
 			os.Exit(1)
 		}

@@ -27,7 +27,8 @@ import (
 	"time"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -70,11 +71,19 @@ func (f *fakeMirrorFetcher) set(counts map[string]int64, err error) {
 }
 
 func mirrorPercentFor(snap cachev3.ResourceSnapshot, sourceCluster, targetCluster string) (uint32, bool) {
-	rcRes, ok := snap.GetResources(resource.RouteType)["local_route"]
+	lisRes, ok := snap.GetResources(resource.ListenerType)["ingress_listener"]
 	if !ok {
 		return 0, false
 	}
-	rc := rcRes.(*route.RouteConfiguration)
+	lis := lisRes.(*listener.Listener)
+	var hcmCfg hcm.HttpConnectionManager
+	if err := lis.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcmCfg); err != nil {
+		return 0, false
+	}
+	rc := hcmCfg.GetRouteConfig()
+	if rc == nil {
+		return 0, false
+	}
 	for _, vh := range rc.VirtualHosts {
 		for _, r := range vh.Routes {
 			act := r.GetRoute()

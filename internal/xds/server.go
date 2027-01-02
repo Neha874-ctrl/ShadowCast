@@ -404,9 +404,33 @@ func RunServer(ctx context.Context, cache cachev3.SnapshotCache, port int) error
 
 // RunServerWithCallbacks starts the xDS gRPC server with explicit Envoy stream callbacks.
 func RunServerWithCallbacks(ctx context.Context, cache cachev3.SnapshotCache, port int, callbacks serverv3.Callbacks) error {
+	return RunServerWithOptions(ctx, cache, port, callbacks, nil)
+}
+
+// RunServerWithOptions starts the xDS gRPC server with optional mutual TLS (mTLS).
+// When tlsCfg is non-nil and Enabled is true, invalid or missing certificates fail closed
+// and never downgrade to plaintext transport.
+func RunServerWithOptions(
+	ctx context.Context,
+	cache cachev3.SnapshotCache,
+	port int,
+	callbacks serverv3.Callbacks,
+	tlsCfg *TLSConfig,
+) error {
+	var serverOpts []grpc.ServerOption
+	mtlsEnabled := false
+	if tlsCfg != nil && tlsCfg.Enabled {
+		creds, err := LoadServerTLSCredentials(*tlsCfg)
+		if err != nil {
+			return fmt.Errorf("refusing to start xDS gRPC server without valid mTLS credentials: %w", err)
+		}
+		serverOpts = append(serverOpts, grpc.Creds(creds))
+		mtlsEnabled = true
+	}
+
 	srv := serverv3.NewServer(ctx, cache, callbacks)
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(serverOpts...)
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return fmt.Errorf("failed to listen on port %d: %w", port, err)
@@ -419,7 +443,7 @@ func RunServerWithCallbacks(ctx context.Context, cache cachev3.SnapshotCache, po
 	routeservice.RegisterRouteDiscoveryServiceServer(grpcServer, srv)
 	listenerservice.RegisterListenerDiscoveryServiceServer(grpcServer, srv)
 
-	log.Info("Starting xDS gRPC server", "port", port)
+	log.Info("Starting xDS gRPC server", "port", port, "mtls", mtlsEnabled)
 
 	go func() {
 		<-ctx.Done()
