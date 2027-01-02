@@ -90,6 +90,11 @@ UPSTREAM_LATENCY_MS = Histogram(
     ["upstream"],
     buckets=(5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000),
 )
+CANDIDATE_RESPONSES = Counter(
+    "diferencia_candidate_responses_total",
+    "Total candidate upstream responses grouped by session ID and status class",
+    ["session_id", "status_class"],
+)
 
 
 @dataclass
@@ -422,8 +427,13 @@ def create_app(config: EngineConfig | None = None, http_session: requests.Sessio
             )
             c_latency_ms = (time.perf_counter() - c_start) * 1000
             UPSTREAM_LATENCY_MS.labels(upstream="candidate").observe(c_latency_ms)
+            CANDIDATE_RESPONSES.labels(
+                session_id=session_id or "default",
+                status_class=f"{c_res.status_code // 100}xx",
+            ).inc()
         except requests.RequestException as exc:
             c_latency_ms = (time.perf_counter() - c_start) * 1000
+            CANDIDATE_RESPONSES.labels(session_id=session_id or "default", status_class="error").inc()
             MISMATCH_TOTAL.inc()
             CLASSIFICATION_TOTAL.labels(classification=CLASS_REQUEST_FAILURE).inc()
             record = {

@@ -45,6 +45,40 @@ def build_shadow_error_rate_query(session: dict[str, Any], window: str = "10s") 
     )
 
 
+def build_diferencia_session_error_rate_query(session: dict[str, Any], window: str = "10s") -> str:
+    """Build a session-scoped PromQL error-rate query against Diferencia candidate telemetry.
+
+    Counts both HTTP 5xx candidate responses and upstream transport failures ('error')
+    tagged with this session's X-Shadow-Session-ID label.
+    """
+    session_id = str(session.get("id", "")).strip()
+    if not session_id:
+        return ""
+    esc_sid = _prom_label_escape(session_id)
+    return (
+        f'sum(rate(diferencia_candidate_responses_total{{session_id="{esc_sid}",status_class=~"5xx|error"}}[{window}]))'
+        f' / clamp_min(sum(rate(diferencia_candidate_responses_total{{session_id="{esc_sid}"}}[{window}])), 0.001)'
+    )
+
+
+def detect_shared_shadow_clusters(sessions: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Return mapping of shadow_cluster -> sorted session IDs when >=2 sessions share a cluster."""
+    groups: dict[str, list[str]] = {}
+    for session in sessions:
+        _, shad_cluster = resolve_session_cluster_names(session)
+        sid = str(session.get("id", ""))
+        if shad_cluster and sid:
+            groups.setdefault(shad_cluster, []).append(sid)
+    return {cluster: sorted(sids) for cluster, sids in groups.items() if len(sids) >= 2}
+
+
+VALID_ATTRIBUTION_STATUSES = {
+    "ISOLATED",
+    "SESSION_SCOPED_DIFERENCIA",
+    "SHARED_CLUSTER_AMBIGUOUS",
+}
+
+
 @dataclass
 class CircuitBreakerEntry:
     session_id: str
@@ -58,6 +92,9 @@ class CircuitBreakerEntry:
     opened_at: float | None = None
     last_evaluated_at: str | None = None
     last_recovered_at: str | None = None
+    shadow_cluster: str = ""
+    attribution_status: str = "ISOLATED"
+    shared_with: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +108,9 @@ class CircuitBreakerEntry:
             "opened_at": self.opened_at,
             "last_evaluated_at": self.last_evaluated_at,
             "last_recovered_at": self.last_recovered_at,
+            "shadow_cluster": self.shadow_cluster,
+            "attribution_status": self.attribution_status,
+            "shared_with": list(self.shared_with),
         }
 
     @classmethod
@@ -81,6 +121,13 @@ class CircuitBreakerEntry:
         state = "OPEN" if tripped else str(raw.get("state", "CLOSED")).upper()
         if state not in {"CLOSED", "OPEN"}:
             state = "OPEN" if tripped else "CLOSED"
+        _, current_cluster = resolve_session_cluster_names(session)
+        stored_cluster = str(raw.get("shadow_cluster") or current_cluster)
+        attr_status = str(raw.get("attribution_status", "ISOLATED")).upper()
+        if attr_status not in VALID_ATTRIBUTION_STATUSES:
+            attr_status = "ISOLATED"
+        raw_shared = raw.get("shared_with")
+        shared_with = sorted({str(x) for x in raw_shared if str(x) and str(x) != str(session["id"])}) if isinstance(raw_shared, list) else []
         return cls(
             session_id=str(session["id"]),
             state=state,
@@ -93,6 +140,9 @@ class CircuitBreakerEntry:
             opened_at=raw.get("opened_at"),
             last_evaluated_at=raw.get("last_evaluated_at"),
             last_recovered_at=raw.get("last_recovered_at"),
+            shadow_cluster=stored_cluster,
+            attribution_status=attr_status,
+            shared_with=shared_with,
         )
 
 
@@ -108,10 +158,29 @@ class CircuitBreakerRegistry:
 
     def sync_from_session(self, session: dict[str, Any]) -> CircuitBreakerEntry:
         sid = str(session["id"])
+        _, current_cluster = resolve_session_cluster_names(session)
         with self._lock:
             entry = CircuitBreakerEntry.from_session(session)
+            if current_cluster and entry.shadow_cluster and entry.shadow_cluster != current_cluster:
+                self._reset_for_cluster_change(entry, current_cluster)
+            elif current_cluster and not entry.shadow_cluster:
+                entry.shadow_cluster = current_cluster
             self._entries[sid] = entry
             return entry
+
+    @staticmethod
+    def _reset_for_cluster_change(entry: CircuitBreakerEntry, new_cluster: str) -> bool:
+        was_open = entry.state == "OPEN"
+        entry.state = "CLOSED"
+        entry.failure_count = 0
+        entry.success_count = 0
+        entry.consecutive_failures = 0
+        entry.last_error_rate = 0.0
+        entry.opened_at = None
+        entry.shadow_cluster = new_cluster
+        entry.attribution_status = "ISOLATED"
+        entry.shared_with = []
+        return was_open
 
     def get(self, session_id: str) -> CircuitBreakerEntry | None:
         with self._lock:
@@ -124,6 +193,40 @@ class CircuitBreakerRegistry:
         with self._lock:
             self._entries.pop(session_id, None)
 
+    def mark_ambiguous(
+        self,
+        session: dict[str, Any],
+        shared_with: list[str],
+        *,
+        now_iso: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record that telemetry for this session's shared cluster lacks session-level attribution.
+
+        Does not alter failure/success counts or trip/recover state, preventing false cross-session trips.
+        Returns (changed_attribution, entry_dict).
+        """
+        sid = str(session["id"])
+        _, current_cluster = resolve_session_cluster_names(session)
+        others = sorted({s for s in shared_with if s and s != sid})
+        ts_iso = now_iso or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            entry = self._entries.get(sid)
+            if entry is None:
+                entry = CircuitBreakerEntry.from_session(session)
+                self._entries[sid] = entry
+            if current_cluster and entry.shadow_cluster and entry.shadow_cluster != current_cluster:
+                self._reset_for_cluster_change(entry, current_cluster)
+            elif current_cluster:
+                entry.shadow_cluster = current_cluster
+            changed_attr = (
+                entry.attribution_status != "SHARED_CLUSTER_AMBIGUOUS"
+                or entry.shared_with != others
+            )
+            entry.attribution_status = "SHARED_CLUSTER_AMBIGUOUS"
+            entry.shared_with = others
+            entry.last_evaluated_at = ts_iso
+            return changed_attr, entry.to_dict()
+
     def evaluate(
         self,
         session: dict[str, Any],
@@ -131,18 +234,26 @@ class CircuitBreakerRegistry:
         *,
         now: float | None = None,
         auto_recover: bool | None = None,
+        attribution_status: str = "ISOLATED",
+        shared_with: list[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Evaluate a single session's error rate independently.
 
+        If the session's shadow cluster changed since the last evaluation, previous
+        counters and OPEN state are reset cleanly so the new cluster starts fresh.
+
         Returns (transition, entry_dict) where transition is one of:
           - "TRIPPED": transitioned CLOSED -> OPEN
-          - "RECOVERED": transitioned OPEN -> CLOSED after cooldown elapsed
+          - "RECOVERED": transitioned OPEN -> CLOSED (after cooldown elapsed or cluster changed)
           - "UNCHANGED": remained in current state
         """
         sid = str(session["id"])
+        _, current_cluster = resolve_session_cluster_names(session)
         now_ts = time.time() if now is None else now
         now_iso = datetime.now(timezone.utc).isoformat()
         should_auto_recover = bool(session.get("circuit_breaker_auto_recover", False)) if auto_recover is None else auto_recover
+        norm_attr = attribution_status if attribution_status in VALID_ATTRIBUTION_STATUSES else "ISOLATED"
+        others = sorted({s for s in (shared_with or []) if s and s != sid})
 
         with self._lock:
             entry = self._entries.get(sid)
@@ -150,10 +261,18 @@ class CircuitBreakerRegistry:
                 entry = CircuitBreakerEntry.from_session(session)
                 self._entries[sid] = entry
 
+            was_open_before_cluster_change = False
+            if current_cluster and entry.shadow_cluster and entry.shadow_cluster != current_cluster:
+                was_open_before_cluster_change = self._reset_for_cluster_change(entry, current_cluster)
+            elif current_cluster and not entry.shadow_cluster:
+                entry.shadow_cluster = current_cluster
+
             entry.threshold = float(session.get("circuit_breaker_threshold", entry.threshold))
             entry.cooldown_seconds = max(0.0, float(session.get("circuit_breaker_cooldown_seconds", entry.cooldown_seconds)))
             entry.last_error_rate = float(error_rate)
             entry.last_evaluated_at = now_iso
+            entry.attribution_status = norm_attr
+            entry.shared_with = others
 
             if entry.state == "CLOSED":
                 if error_rate > entry.threshold:
@@ -164,6 +283,9 @@ class CircuitBreakerRegistry:
                     return "TRIPPED", entry.to_dict()
                 entry.success_count += 1
                 entry.consecutive_failures = 0
+                if was_open_before_cluster_change:
+                    entry.last_recovered_at = now_iso
+                    return "RECOVERED", entry.to_dict()
                 return "UNCHANGED", entry.to_dict()
 
             # Currently OPEN: remain isolated; only recover this session after its own cooldown.
@@ -184,6 +306,7 @@ class CircuitBreakerRegistry:
 
     def reset(self, session: dict[str, Any]) -> dict[str, Any]:
         sid = str(session["id"])
+        _, current_cluster = resolve_session_cluster_names(session)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             entry = self._entries.get(sid) or CircuitBreakerEntry.from_session(session)
@@ -193,6 +316,10 @@ class CircuitBreakerRegistry:
             entry.last_recovered_at = now_iso
             entry.threshold = float(session.get("circuit_breaker_threshold", entry.threshold))
             entry.cooldown_seconds = max(0.0, float(session.get("circuit_breaker_cooldown_seconds", entry.cooldown_seconds)))
+            if current_cluster:
+                entry.shadow_cluster = current_cluster
+            entry.attribution_status = "ISOLATED"
+            entry.shared_with = []
             self._entries[sid] = entry
             return entry.to_dict()
 

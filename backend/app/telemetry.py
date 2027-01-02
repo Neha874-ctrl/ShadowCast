@@ -1,5 +1,6 @@
 from urllib.parse import urlencode, urlparse
 import httpx
+from .circuit_breaker import resolve_session_cluster_names
 from .config import (
     PROMETHEUS_URL,
     GRAFANA_URL,
@@ -8,18 +9,28 @@ from .config import (
     ENVOY_SHADOW_CLUSTER,
 )
 
-async def prom_instant_query(query: str) -> float:
+async def prom_instant_query_optional(query: str) -> float | None:
+    """Query Prometheus and return None when no series exists or the query fails.
+
+    Callers that must distinguish 'missing telemetry' from a real 0.0 error rate
+    should use this helper instead of prom_instant_query().
+    """
     try:
         async with httpx.AsyncClient(timeout=3.0) as hc:
             resp = await hc.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": query})
             data = resp.json()
             results = data.get("data", {}).get("result", [])
             if not results:
-                return 0.0
+                return None
             val = float(results[0]["value"][1])
-            return 0.0 if (val != val) else round(val, 4)  # guard NaN
+            return None if (val != val) else round(val, 4)  # guard NaN
     except Exception:
-        return 0.0
+        return None
+
+
+async def prom_instant_query(query: str) -> float:
+    val = await prom_instant_query_optional(query)
+    return 0.0 if val is None else val
 
 async def prom_range_query(query: str, minutes: int = 15, step: str = "15s") -> list[dict]:
     import time
@@ -76,9 +87,9 @@ def build_grafana_url(session: dict) -> str:
 
 async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
     w = f"{window_sec}s"
-    pri_cluster, shad_cluster = _resolve_envoy_clusters(session)
+    pri_cluster, shad_cluster = resolve_session_cluster_names(session)
     # Scope queries strictly to THIS session's own primary/shadow Envoy clusters
-    # so concurrent sessions never aggregate each other's traffic or error rates.
+    # so concurrent sessions never collapse onto a shared default shadow cluster.
     pri_selector = f'envoy_cluster_name="{pri_cluster}"' if pri_cluster else 'envoy_cluster_name!~".*(shadow|diferencia).*"'
     shad_selector = f'envoy_cluster_name="{shad_cluster}"' if shad_cluster else 'envoy_cluster_name=~".*(shadow|diferencia).*"'
 
@@ -133,5 +144,10 @@ async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
             "p95_latency_ms": round(shad_p95 - pri_p95, 2),
             "success_rate_drop": round(pri_pass - shad_pass, 2),
             "circuit_breaker_status": "TRIPPED" if session.get("circuit_breaker_active") else "NORMAL",
+            "circuit_breaker_state": (session.get("circuit_breaker") or {}).get(
+                "state",
+                "OPEN" if session.get("circuit_breaker_active") else "CLOSED",
+            ),
+            "attribution_status": (session.get("circuit_breaker") or {}).get("attribution_status", "ISOLATED"),
         },
     }

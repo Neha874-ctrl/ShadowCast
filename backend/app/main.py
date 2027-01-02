@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -15,7 +16,9 @@ from pydantic import BaseModel, Field, HttpUrl
 from .audit import emit_audit_event
 from .circuit_breaker import (
     CircuitBreakerRegistry,
+    build_diferencia_session_error_rate_query,
     build_shadow_error_rate_query,
+    detect_shared_shadow_clusters,
     resolve_session_cluster_names,
 )
 from .config import (
@@ -34,7 +37,12 @@ from .state_store import (
     is_session_actively_mirroring,
     session_state_code,
 )
-from .telemetry import build_grafana_url, collect_session_metrics, prom_instant_query, prom_range_query
+from .telemetry import (
+    build_grafana_url,
+    collect_session_metrics,
+    prom_instant_query_optional,
+    prom_range_query,
+)
 
 # --- PERSISTENT SERVER-SIDE SESSION STORE (atomic + locked + restart-reconciled) ---
 state_store = SessionStateStore(STATE_FILE)
@@ -59,82 +67,160 @@ def save_state():
 
 # --- 5-SECOND BACKGROUND CIRCUIT BREAKER WATCHDOG (PER-SESSION ISOLATED) ---
 scheduler = AsyncIOScheduler()
+_watchdog_lock = asyncio.Lock()
 
 
 async def circuit_breaker_watchdog():
-    """Evaluate every ACTIVE and OPEN (auto-recover) session independently using its own shadow cluster."""
-    candidates = [
-        s for s in state_store.snapshot_sessions()
-        if is_session_actively_mirroring(s)
-        or (s.get("status") == "CIRCUIT_BREAKER_TRIPPED" and s.get("circuit_breaker_auto_recover", False))
-    ]
-    if not candidates:
-        return
+    """Evaluate every ACTIVE and OPEN (auto-recover) session independently.
 
-    # Query each session's own shadow cluster outside state_store._lock so slow HTTP calls never block API writes.
-    err_rates: dict[str, float] = {}
-    for snap in candidates:
-        q = build_shadow_error_rate_query(snap, window="10s")
-        if not q:
-            continue
-        err_rates[snap["id"]] = await prom_instant_query(q)
+    Uses _watchdog_lock so overlapping runs cannot race or overwrite newer evaluations.
+    When multiple sessions share a single shadow cluster (e.g. diferencia-service):
+      - Prefers session-scoped Diferencia telemetry (diferencia_candidate_responses_total).
+      - If unavailable, marks attribution_status="SHARED_CLUSTER_AMBIGUOUS" and refuses to
+        cross-trip unrelated sessions on unattributable cluster-level metrics.
+    """
+    async with _watchdog_lock:
+        candidates = [
+            s for s in state_store.snapshot_sessions()
+            if is_session_actively_mirroring(s)
+            or (s.get("status") == "CIRCUIT_BREAKER_TRIPPED" and s.get("circuit_breaker_auto_recover", False))
+        ]
+        if not candidates:
+            return
 
-    changed_any = False
-    with state_store._lock:
-        for sid, err_rate in err_rates.items():
-            live = SESSIONS.get(sid)
-            if not live:
-                circuit_breakers.remove(sid)
-                continue
-            if not is_session_actively_mirroring(live) and not (
-                live.get("status") == "CIRCUIT_BREAKER_TRIPPED" and live.get("circuit_breaker_auto_recover", False)
-            ):
+        shared_clusters = detect_shared_shadow_clusters(candidates)
+
+        # Query Prometheus outside state_store._lock so slow scrapes never block API writes.
+        evaluations: dict[str, tuple[str, float | None, str, list[str], str]] = {}
+        for snap in candidates:
+            sid = snap["id"]
+            _, shad_cluster = resolve_session_cluster_names(snap)
+            if not shad_cluster:
                 continue
 
-            transition, cb_dict = circuit_breakers.evaluate(live, err_rate)
-            prev_cb = live.get("circuit_breaker")
-            live["circuit_breaker"] = cb_dict
+            if shad_cluster in shared_clusters:
+                q_dif = build_diferencia_session_error_rate_query(snap, window="10s")
+                val = await prom_instant_query_optional(q_dif) if q_dif else None
+                if val is not None:
+                    evaluations[sid] = (
+                        "EVAL",
+                        val,
+                        "SESSION_SCOPED_DIFERENCIA",
+                        shared_clusters[shad_cluster],
+                        shad_cluster,
+                    )
+                else:
+                    evaluations[sid] = (
+                        "AMBIGUOUS",
+                        None,
+                        "SHARED_CLUSTER_AMBIGUOUS",
+                        shared_clusters[shad_cluster],
+                        shad_cluster,
+                    )
+            else:
+                q = build_shadow_error_rate_query(snap, window="10s")
+                if not q:
+                    continue
+                val = await prom_instant_query_optional(q)
+                if val is None:
+                    # Missing series / unreachable Prometheus must not be miscounted as a healthy 0.0 rate.
+                    continue
+                evaluations[sid] = ("EVAL", val, "ISOLATED", [], shad_cluster)
 
-            if transition == "TRIPPED":
-                k8s_bridge.upsert_shadow_policy(live, 0)
-                live["status"] = "CIRCUIT_BREAKER_TRIPPED"
-                live["circuit_breaker_active"] = True
-                live["prometheus_active"] = False
-                live["updated_at"] = datetime.now(timezone.utc).isoformat()
-                ANOMALIES.append({
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "session_id": sid,
-                    "type": "CIRCUIT_BREAKER_TRIP",
-                    "shadow_5xx_rate": round(err_rate * 100, 2),
-                    "details": f"Shadow 5xx rate ({round(err_rate * 100, 1)}%) exceeded threshold. Mirroring auto-zeroed.",
-                })
-                emit_audit_event(
-                    "circuit_breaker.trip",
-                    outcome="triggered",
-                    actor="watchdog",
-                    resource=sid,
-                    details={"shadow_5xx_rate_pct": round(err_rate * 100, 2), "threshold": cb_dict["threshold"]},
-                )
-                changed_any = True
-            elif transition == "RECOVERED":
-                k8s_bridge.upsert_shadow_policy(live, live.get("mirror_percentage", 0))
-                live["status"] = "ACTIVE"
-                live["circuit_breaker_active"] = False
-                live["prometheus_active"] = True
-                live["updated_at"] = datetime.now(timezone.utc).isoformat()
-                emit_audit_event(
-                    "circuit_breaker.recover",
-                    outcome="recovered",
-                    actor="watchdog",
-                    resource=sid,
-                    details={"shadow_5xx_rate_pct": round(err_rate * 100, 2)},
-                )
-                changed_any = True
-            elif prev_cb != cb_dict:
-                changed_any = True
+        changed_any = False
+        with state_store._lock:
+            for sid, (mode, err_rate, attr_status, shared_with, snap_cluster) in evaluations.items():
+                live = SESSIONS.get(sid)
+                if not live:
+                    circuit_breakers.remove(sid)
+                    continue
+                if not is_session_actively_mirroring(live) and not (
+                    live.get("status") == "CIRCUIT_BREAKER_TRIPPED" and live.get("circuit_breaker_auto_recover", False)
+                ):
+                    continue
 
-        if changed_any:
-            save_state()
+                _, live_cluster = resolve_session_cluster_names(live)
+                if live_cluster != snap_cluster:
+                    # Session target changed while Prometheus query was in flight; discard stale sample.
+                    continue
+
+                if mode == "AMBIGUOUS":
+                    prev_cb = live.get("circuit_breaker")
+                    became_ambiguous, cb_dict = circuit_breakers.mark_ambiguous(live, shared_with)
+                    live["circuit_breaker"] = cb_dict
+                    if became_ambiguous:
+                        emit_audit_event(
+                            "circuit_breaker.attribution_ambiguous",
+                            outcome="warning",
+                            actor="watchdog",
+                            resource=sid,
+                            details={
+                                "shared_cluster": snap_cluster,
+                                "shared_with": cb_dict["shared_with"],
+                                "reason": "no_session_scoped_diferencia_metric",
+                            },
+                        )
+                    if prev_cb != cb_dict:
+                        changed_any = True
+                    continue
+
+                assert err_rate is not None
+                transition, cb_dict = circuit_breakers.evaluate(
+                    live,
+                    err_rate,
+                    attribution_status=attr_status,
+                    shared_with=shared_with,
+                )
+                prev_cb = live.get("circuit_breaker")
+                live["circuit_breaker"] = cb_dict
+
+                if transition == "TRIPPED":
+                    k8s_bridge.upsert_shadow_policy(live, 0)
+                    live["status"] = "CIRCUIT_BREAKER_TRIPPED"
+                    live["circuit_breaker_active"] = True
+                    live["prometheus_active"] = False
+                    live["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    ANOMALIES.append({
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "session_id": sid,
+                        "type": "CIRCUIT_BREAKER_TRIP",
+                        "shadow_5xx_rate": round(err_rate * 100, 2),
+                        "details": f"Shadow 5xx rate ({round(err_rate * 100, 1)}%) exceeded threshold. Mirroring auto-zeroed.",
+                    })
+                    emit_audit_event(
+                        "circuit_breaker.trip",
+                        outcome="triggered",
+                        actor="watchdog",
+                        resource=sid,
+                        details={
+                            "shadow_5xx_rate_pct": round(err_rate * 100, 2),
+                            "threshold": cb_dict["threshold"],
+                            "attribution_status": attr_status,
+                        },
+                    )
+                    changed_any = True
+                elif transition == "RECOVERED":
+                    k8s_bridge.upsert_shadow_policy(live, live.get("mirror_percentage", 0))
+                    live["status"] = "ACTIVE"
+                    live["circuit_breaker_active"] = False
+                    live["prometheus_active"] = True
+                    live["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    emit_audit_event(
+                        "circuit_breaker.recover",
+                        outcome="recovered",
+                        actor="watchdog",
+                        resource=sid,
+                        details={
+                            "shadow_5xx_rate_pct": round(err_rate * 100, 2),
+                            "attribution_status": attr_status,
+                        },
+                    )
+                    changed_any = True
+                elif prev_cb != cb_dict:
+                    changed_any = True
+
+            if changed_any:
+                save_state()
 
 
 @asynccontextmanager
@@ -156,7 +242,15 @@ async def lifespan(_app: FastAPI):
         },
     )
     if not scheduler.running:
-        scheduler.add_job(circuit_breaker_watchdog, "interval", seconds=5, id="circuit-breaker-watchdog", replace_existing=True)
+        scheduler.add_job(
+            circuit_breaker_watchdog,
+            "interval",
+            seconds=5,
+            id="circuit-breaker-watchdog",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.start()
     try:
         yield
