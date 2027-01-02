@@ -207,11 +207,15 @@ func ResolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) map[string]
 	return out
 }
 
-// resolvePolicyClusters keeps short Envoy cluster names when unique across namespaces
-// (preserving Prometheus/Grafana labels) and qualifies colliding cross-namespace names
-// as "<service>.<namespace>".
+// resolvePolicyClusters keeps short Envoy cluster names when unique (preserving
+// Prometheus/Grafana labels for single-policy deployments) and qualifies colliding names:
+//   - cross-namespace source/target collisions: "<service>.<namespace>"
+//   - multiple active policies sharing the same targetService: "<target>--<ns>-<name>"
+//     so Envoy emits independent per-policy upstream request/error counters even when
+//     multiple policies mirror to the same underlying Kubernetes Service.
 func resolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) []resolvedPolicy {
 	nsBySvc := make(map[string]map[string]bool)
+	targetUsers := make(map[string]int)
 	record := func(svc, ns string) {
 		if _, ok := nsBySvc[svc]; !ok {
 			nsBySvc[svc] = make(map[string]bool)
@@ -222,22 +226,35 @@ func resolvePolicyClusters(policies []*trafficv1alpha1.ShadowPolicy) []resolvedP
 		record(p.Spec.SourceService, p.Namespace)
 		if p.Spec.MirrorPercentage > 0 {
 			record(p.Spec.TargetService, p.Namespace)
+			targetUsers[p.Namespace+"/"+p.Spec.TargetService]++
 		}
 	}
 
-	clusterName := func(svc, ns string) string {
+	sourceClusterName := func(svc, ns string) string {
 		if len(nsBySvc[svc]) > 1 && ns != "" {
 			return fmt.Sprintf("%s.%s", svc, ns)
 		}
 		return svc
 	}
 
+	targetClusterName := func(p *trafficv1alpha1.ShadowPolicy) string {
+		base := sourceClusterName(p.Spec.TargetService, p.Namespace)
+		if p.Spec.MirrorPercentage > 0 && targetUsers[p.Namespace+"/"+p.Spec.TargetService] > 1 {
+			ns := p.Namespace
+			if ns == "" {
+				ns = "default"
+			}
+			return fmt.Sprintf("%s--%s-%s", base, ns, p.Name)
+		}
+		return base
+	}
+
 	out := make([]resolvedPolicy, 0, len(policies))
 	for _, p := range policies {
 		out = append(out, resolvedPolicy{
 			policy:        p,
-			sourceCluster: clusterName(p.Spec.SourceService, p.Namespace),
-			targetCluster: clusterName(p.Spec.TargetService, p.Namespace),
+			sourceCluster: sourceClusterName(p.Spec.SourceService, p.Namespace),
+			targetCluster: targetClusterName(p),
 		})
 	}
 	return out

@@ -30,6 +30,10 @@ const (
 	// are stripped from routes before dispatching upstream. Defaults to true when omitted.
 	StripAuthAnnotation = "shadowcast.io/strip-auth"
 
+	// SessionIDAnnotation optionally identifies the ShadowCast session owning a ShadowPolicy
+	// so Envoy can propagate X-Shadow-Session-ID on unmerged routes for Diferencia attribution.
+	SessionIDAnnotation = "shadowcast.io/session-id"
+
 	// DefaultListenerPort preserves backward compatibility with config/envoy and existing tests.
 	DefaultListenerPort uint32 = 10000
 
@@ -138,6 +142,19 @@ func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy, sourceCluster, tar
 		stripHeaders = []string{"authorization", "cookie"}
 	}
 
+	var addHeaders []*core.HeaderValueOption
+	if policy != nil && policy.Annotations != nil {
+		if sid := strings.TrimSpace(policy.Annotations[SessionIDAnnotation]); sid != "" {
+			addHeaders = append(addHeaders, &core.HeaderValueOption{
+				Header: &core.HeaderValue{
+					Key:   "X-Shadow-Session-ID",
+					Value: sid,
+				},
+				AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+			})
+		}
+	}
+
 	return &route.Route{
 		Name: fmt.Sprintf("shadowpolicy-%s-%s", policy.Namespace, policy.Name),
 		Match: &route.RouteMatch{
@@ -155,6 +172,7 @@ func makeRouteForPolicy(policy *trafficv1alpha1.ShadowPolicy, sourceCluster, tar
 			},
 		},
 		RequestHeadersToRemove: stripHeaders,
+		RequestHeadersToAdd:    addHeaders,
 	}
 }
 
@@ -234,6 +252,9 @@ func buildRoutesForSource(sourceCluster string, entries []resolvedPolicy) []*rou
 		if shouldStripAuth(p) && len(mergedCatchAll.RequestHeadersToRemove) == 0 {
 			mergedCatchAll.RequestHeadersToRemove = []string{"authorization", "cookie"}
 		}
+		// Never stamp a single session's X-Shadow-Session-ID onto a merged route shared by
+		// multiple catch-all policies; Envoy cluster names disambiguate them instead.
+		mergedCatchAll.RequestHeadersToAdd = nil
 		mergedCatchAll.Name = mergedCatchAll.Name + "," + fmt.Sprintf("%s-%s", p.Namespace, p.Name)
 	}
 

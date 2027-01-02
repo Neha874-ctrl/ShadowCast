@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -606,5 +607,147 @@ func TestMakeHTTPListenerAndRouteConfig(t *testing.T) {
 	l, err := makeHTTPListener("ingress_listener", 10000, routeCfg)
 	if err != nil || l.Name != "ingress_listener" {
 		t.Fatalf("makeHTTPListener failed: %v", err)
+	}
+}
+
+func TestBuildMultiPolicySnapshot_SharedTargetDisambiguatesClustersAndSessionHeader(t *testing.T) {
+	polA := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pol-a",
+			Namespace:   "default",
+			Annotations: map[string]string{SessionIDAnnotation: "sess-a"},
+		},
+		Spec: trafficv1alpha1.ShadowPolicySpec{
+			SourceService:    "svc-a",
+			TargetService:    "shared-shadow",
+			MirrorPercentage: 30,
+		},
+	}
+	polB := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pol-b",
+			Namespace:   "default",
+			Annotations: map[string]string{SessionIDAnnotation: "sess-b"},
+		},
+		Spec: trafficv1alpha1.ShadowPolicySpec{
+			SourceService:    "svc-b",
+			TargetService:    "shared-shadow",
+			MirrorPercentage: 40,
+		},
+	}
+
+	resolved := ResolvePolicyClusters([]*trafficv1alpha1.ShadowPolicy{polA, polB})
+	wantTgtA := "shared-shadow--default-pol-a"
+	wantTgtB := "shared-shadow--default-pol-b"
+	if resolved["default/pol-a"].TargetCluster != wantTgtA {
+		t.Fatalf("expected pol-a target cluster %q, got %q", wantTgtA, resolved["default/pol-a"].TargetCluster)
+	}
+	if resolved["default/pol-b"].TargetCluster != wantTgtB {
+		t.Fatalf("expected pol-b target cluster %q, got %q", wantTgtB, resolved["default/pol-b"].TargetCluster)
+	}
+
+	snap, err := BuildMultiPolicySnapshot("v-shared-tgt", []*trafficv1alpha1.ShadowPolicy{polA, polB})
+	if err != nil {
+		t.Fatalf("unexpected snapshot build error: %v", err)
+	}
+	clusters := snap.GetResources(resource.ClusterType)
+	for _, want := range []string{"svc-a", "svc-b", wantTgtA, wantTgtB} {
+		cRes, ok := clusters[want]
+		if !ok {
+			t.Fatalf("missing cluster %q in snapshot", want)
+		}
+		if want == wantTgtA || want == wantTgtB {
+			cl := cRes.(*cluster.Cluster)
+			addr := cl.LoadAssignment.Endpoints[0].LbEndpoints[0].HostIdentifier.(*endpoint.LbEndpoint_Endpoint).Endpoint.Address.Address.(*core.Address_SocketAddress).SocketAddress
+			if addr.Address != "shared-shadow.default.svc.cluster.local" {
+				t.Errorf("cluster %q should still resolve to shared-shadow.default.svc.cluster.local, got %q", want, addr.Address)
+			}
+		}
+	}
+
+	rc := inlineRouteConfig(t, snap)
+	foundHeader := map[string]string{}
+	for _, vh := range rc.VirtualHosts {
+		for _, rt := range vh.Routes {
+			for _, h := range rt.RequestHeadersToAdd {
+				if h.GetHeader().GetKey() == "X-Shadow-Session-ID" {
+					foundHeader[rt.GetRoute().GetCluster()] = h.GetHeader().GetValue()
+				}
+			}
+		}
+	}
+	if foundHeader["svc-a"] != "sess-a" || foundHeader["svc-b"] != "sess-b" {
+		t.Fatalf("expected independent X-Shadow-Session-ID headers per route, got %+v", foundHeader)
+	}
+
+	// Merged catch-all routes (same source, different targets) must NOT stamp one session's ID onto both.
+	m1 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "default", Annotations: map[string]string{SessionIDAnnotation: "s1"}},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "shared-src", TargetService: "tgt-1", MirrorPercentage: 10},
+	}
+	m2 := &trafficv1alpha1.ShadowPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "m2", Namespace: "default", Annotations: map[string]string{SessionIDAnnotation: "s2"}},
+		Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "shared-src", TargetService: "tgt-2", MirrorPercentage: 20},
+	}
+	mergedSnap, err := BuildMultiPolicySnapshot("v-merged", []*trafficv1alpha1.ShadowPolicy{m1, m2})
+	if err != nil {
+		t.Fatalf("unexpected merged snapshot error: %v", err)
+	}
+	mrc := inlineRouteConfig(t, mergedSnap)
+	for _, rt := range mrc.VirtualHosts[0].Routes {
+		if len(rt.RequestHeadersToAdd) != 0 {
+			t.Fatalf("merged catch-all route %q must not stamp single X-Shadow-Session-ID, got %+v", rt.Name, rt.RequestHeadersToAdd)
+		}
+	}
+}
+
+func TestConnectionTracker_ConcurrentStress(t *testing.T) {
+	tr := NewConnectionTracker()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			nodeID := "envoy-node"
+			if id%2 == 0 {
+				nodeID = "envoy-node-a"
+			}
+			streamID := int64(id + 1)
+			_ = tr.OnStreamOpen(context.Background(), streamID, resource.ClusterType)
+			for step := 0; step < 50; step++ {
+				ver := "v-1"
+				if step%2 == 0 {
+					ver = "v-2"
+				}
+				tr.RecordPublishedVersion(nodeID, ver)
+				_ = tr.OnStreamRequest(streamID, &discoverygrpc.DiscoveryRequest{
+					Node:        &core.Node{Id: nodeID},
+					TypeUrl:     resource.ClusterType,
+					VersionInfo: ver,
+				})
+				if step%5 == 0 {
+					_ = tr.OnStreamRequest(streamID, &discoverygrpc.DiscoveryRequest{
+						Node:        &core.Node{Id: nodeID},
+						TypeUrl:     resource.ListenerType,
+						VersionInfo: ver,
+						ErrorDetail: &status.Status{Message: "transient nack"},
+					})
+				} else {
+					_ = tr.OnStreamRequest(streamID, &discoverygrpc.DiscoveryRequest{
+						Node:        &core.Node{Id: nodeID},
+						TypeUrl:     resource.ListenerType,
+						VersionInfo: ver,
+					})
+				}
+				_ = tr.Snapshot()
+				_ = tr.HasAckedVersion(nodeID, ver)
+				_ = tr.LastNackForNode(nodeID)
+			}
+			tr.OnStreamClosed(streamID, &core.Node{Id: nodeID})
+		}(i)
+	}
+	wg.Wait()
+	if tr.HasActiveStream() {
+		t.Fatalf("expected 0 active streams after stress test")
 	}
 }

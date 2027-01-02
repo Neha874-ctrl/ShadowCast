@@ -9,23 +9,41 @@ from .config import (
     ENVOY_SHADOW_CLUSTER,
 )
 
-async def prom_instant_query_optional(query: str) -> float | None:
-    """Query Prometheus and return None when no series exists or the query fails.
+async def prom_instant_sample_optional(query: str) -> tuple[float, float] | None:
+    """Query Prometheus and return (sample_timestamp, value), or None if missing/invalid/failed.
 
-    Callers that must distinguish 'missing telemetry' from a real 0.0 error rate
-    should use this helper instead of prom_instant_query().
+    Callers that must detect stale metrics or distinguish missing telemetry from a real 0.0
+    error rate should use this helper.
     """
+    import math
+
     try:
         async with httpx.AsyncClient(timeout=3.0) as hc:
             resp = await hc.get(f"{PROMETHEUS_URL}/api/v1/query", params={"query": query})
+            if resp.status_code != 200:
+                return None
             data = resp.json()
+            if data.get("status") != "success":
+                return None
             results = data.get("data", {}).get("result", [])
             if not results:
                 return None
-            val = float(results[0]["value"][1])
-            return None if (val != val) else round(val, 4)  # guard NaN
+            pair = results[0].get("value", [])
+            if len(pair) != 2:
+                return None
+            ts = float(pair[0])
+            val = float(pair[1])
+            if math.isnan(ts) or math.isinf(ts) or math.isnan(val) or math.isinf(val):
+                return None
+            return (ts, round(val, 4))
     except Exception:
         return None
+
+
+async def prom_instant_query_optional(query: str) -> float | None:
+    """Query Prometheus and return None when no series exists or the query fails."""
+    sample = await prom_instant_sample_optional(query)
+    return None if sample is None else sample[1]
 
 
 async def prom_instant_query(query: str) -> float:
@@ -143,7 +161,15 @@ async def collect_session_metrics(session: dict, window_sec: int = 300) -> dict:
         "delta": {
             "p95_latency_ms": round(shad_p95 - pri_p95, 2),
             "success_rate_drop": round(pri_pass - shad_pass, 2),
-            "circuit_breaker_status": "TRIPPED" if session.get("circuit_breaker_active") else "NORMAL",
+            "circuit_breaker_status": (
+                "TRIPPED"
+                if session.get("circuit_breaker_active")
+                else (
+                    "HALF_OPEN"
+                    if (session.get("circuit_breaker") or {}).get("state") == "HALF_OPEN"
+                    else "NORMAL"
+                )
+            ),
             "circuit_breaker_state": (session.get("circuit_breaker") or {}).get(
                 "state",
                 "OPEN" if session.get("circuit_breaker_active") else "CLOSED",

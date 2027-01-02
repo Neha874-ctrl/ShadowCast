@@ -31,7 +31,13 @@ logger = logging.getLogger("shadowcast.state_store")
 
 SCHEMA_VERSION = 2
 MAX_ANOMALIES = 500
-VALID_STATUSES = {"INITIALIZED", "ACTIVE", "PAUSED", "CIRCUIT_BREAKER_TRIPPED"}
+VALID_STATUSES = {
+    "INITIALIZED",
+    "ACTIVE",
+    "PAUSED",
+    "CIRCUIT_BREAKER_TRIPPED",
+    "CIRCUIT_BREAKER_HALF_OPEN",
+}
 
 
 def session_state_code(session: dict[str, Any]) -> int:
@@ -41,11 +47,14 @@ def session_state_code(session: dict[str, Any]) -> int:
       0 = INITIALIZED
       1 = ACTIVE (actively mirroring)
       2 = PAUSED
-      3 = CIRCUIT_BREAKER_TRIPPED
+      3 = CIRCUIT_BREAKER_TRIPPED (OPEN)
+      4 = CIRCUIT_BREAKER_HALF_OPEN (probing recovery)
     """
     status = str(session.get("status", "")).upper()
     if session.get("circuit_breaker_active") or status == "CIRCUIT_BREAKER_TRIPPED":
         return 3
+    if status == "CIRCUIT_BREAKER_HALF_OPEN":
+        return 4
     if status == "ACTIVE":
         return 1
     if status == "PAUSED":
@@ -54,8 +63,13 @@ def session_state_code(session: dict[str, Any]) -> int:
 
 
 def is_session_actively_mirroring(session: dict[str, Any]) -> bool:
-    """Single source of truth for whether a session should emit active targets/metrics."""
+    """Single source of truth for whether a session is fully ACTIVE (not paused/tripped/half-open)."""
     return session_state_code(session) == 1
+
+
+def is_session_scraping_metrics(session: dict[str, Any]) -> bool:
+    """Return True for sessions whose metrics must remain scraped (ACTIVE or HALF_OPEN probing)."""
+    return session_state_code(session) in {1, 4}
 
 
 def normalize_session(session: dict[str, Any]) -> bool:
@@ -72,13 +86,20 @@ def normalize_session(session: dict[str, Any]) -> bool:
         session["status"] = raw_status
         changed = True
 
-    # Ensure circuit_breaker_active and status never contradict each other.
+    # Ensure circuit_breaker_active, status, and nested circuit_breaker.state never contradict.
     cb_active = bool(session.get("circuit_breaker_active", False))
     if cb_active and session["status"] != "CIRCUIT_BREAKER_TRIPPED":
         session["status"] = "CIRCUIT_BREAKER_TRIPPED"
         changed = True
     elif session["status"] == "CIRCUIT_BREAKER_TRIPPED" and not cb_active:
         session["circuit_breaker_active"] = True
+        changed = True
+    elif (
+        session["status"] == "ACTIVE"
+        and isinstance(session.get("circuit_breaker"), dict)
+        and str(session["circuit_breaker"].get("state", "")).upper() == "HALF_OPEN"
+    ):
+        session["status"] = "CIRCUIT_BREAKER_HALF_OPEN"
         changed = True
 
     # Clamp mirror_percentage to valid integer range [0, 100].
@@ -91,8 +112,8 @@ def normalize_session(session: dict[str, Any]) -> bool:
         session["mirror_percentage"] = pct
         changed = True
 
-    # Keep prometheus_active strictly aligned with canonical state code.
-    expected_prom_active = is_session_actively_mirroring(session)
+    # Keep prometheus_active strictly aligned with canonical scraping state (ACTIVE or HALF_OPEN).
+    expected_prom_active = is_session_scraping_metrics(session)
     if session.get("prometheus_active") is not expected_prom_active:
         session["prometheus_active"] = expected_prom_active
         changed = True
@@ -334,9 +355,13 @@ class SessionStateStore:
                 crd_name = sid.replace("_", "-")
                 policy = live_policies.get(crd_name)
                 if policy is None:
-                    if is_session_actively_mirroring(sess):
+                    if is_session_scraping_metrics(sess):
                         sess["status"] = "INITIALIZED"
+                        sess["circuit_breaker_active"] = False
                         sess["prometheus_active"] = False
+                        if isinstance(sess.get("circuit_breaker"), dict) and sess["circuit_breaker"].get("state") == "HALF_OPEN":
+                            sess["circuit_breaker"]["state"] = "CLOSED"
+                            sess["circuit_breaker"]["half_open_successes"] = 0
                         sess["k8s_sync"] = {"synced": False, "crd_name": crd_name, "reason": "missing_shadowpolicy_after_restart"}
                         sess["updated_at"] = now_iso
                         summary["deactivated_missing"] += 1
@@ -348,6 +373,18 @@ class SessionStateStore:
                             resource=sid,
                             details={"reason": "missing_shadowpolicy_crd"},
                         )
+                    elif str(sess.get("status", "")).upper() == "CIRCUIT_BREAKER_TRIPPED":
+                        # Preserve tripped status across restarts while flagging orphaned CR.
+                        k8s_sync = sess.get("k8s_sync") if isinstance(sess.get("k8s_sync"), dict) else {}
+                        if k8s_sync.get("reason") != "missing_shadowpolicy_after_restart":
+                            sess["k8s_sync"] = {
+                                "synced": False,
+                                "crd_name": crd_name,
+                                "reason": "missing_shadowpolicy_after_restart",
+                            }
+                            sess["updated_at"] = now_iso
+                            summary["deactivated_missing"] += 1
+                            changed = True
                     continue
 
                 spec = policy.get("spec") or {}

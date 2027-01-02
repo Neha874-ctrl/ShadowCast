@@ -407,6 +407,12 @@ func (r *ShadowPolicyReconciler) SyncMirroredCounts(ctx context.Context) error {
 			if errors.IsNotFound(err) {
 				continue
 			}
+			if errors.IsInvalid(err) {
+				// Policy status may not yet be initialized by Reconcile (e.g. newly created or recreated CR).
+				// Skip this policy so one uninitialized CR never blocks counter updates for other policies.
+				logger.V(1).Info("Skipped mirror counter patch for policy with uninitialized status", "name", key, "error", err.Error())
+				continue
+			}
 			logger.Error(err, "Failed to patch ShadowPolicy totalRequestsMirrored", "name", key, "cluster", names.TargetCluster)
 			return err
 		}

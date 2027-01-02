@@ -513,6 +513,71 @@ var _ = Describe("ShadowPolicy Controller", func() {
 			Eventually(done, 2*time.Second).Should(Receive(BeNil()))
 		})
 
+		It("should isolate mirrored request counts when two policies share the same targetService", func() {
+			nnA := types.NamespacedName{Name: "shared-tgt-a", Namespace: "default"}
+			nnB := types.NamespacedName{Name: "shared-tgt-b", Namespace: "default"}
+			defer cleanup(nnA, nnB)
+
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnA.Name, Namespace: nnA.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "src-shared-a", TargetService: "shared-diferencia", MirrorPercentage: 20},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnB.Name, Namespace: nnB.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "src-shared-b", TargetService: "shared-diferencia", MirrorPercentage: 30},
+			})).To(Succeed())
+
+			fetcher := &fakeMirrorFetcher{
+				counts: map[string]int64{
+					"shared-diferencia--default-shared-tgt-a": 7,
+					"shared-diferencia--default-shared-tgt-b": 42,
+				},
+			}
+			reconciler := &ShadowPolicyReconciler{
+				Client:         k8sClient,
+				Scheme:         k8sClient.Scheme(),
+				SnapshotCache:  cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
+				MetricsFetcher: fetcher,
+				MirrorTracker:  shadowmetrics.NewMirrorCountTracker(),
+			}
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnA})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnB})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+
+			var pA, pB trafficv1alpha1.ShadowPolicy
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(7)))
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(42)))
+
+			// Delete and recreate policy A -> new UID starts clean, policy B unaffected
+			// Even before policy A is reconciled (status.active unset), SyncMirroredCounts must NOT abort policy B!
+			Expect(k8sClient.Delete(ctx, &pA)).To(Succeed())
+			Expect(k8sClient.Create(ctx, &trafficv1alpha1.ShadowPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: nnA.Name, Namespace: nnA.Namespace},
+				Spec:       trafficv1alpha1.ShadowPolicySpec{SourceService: "src-shared-a", TargetService: "shared-diferencia", MirrorPercentage: 20},
+			})).To(Succeed())
+			fetcher.set(map[string]int64{
+				"shared-diferencia--default-shared-tgt-a": 2,
+				"shared-diferencia--default-shared-tgt-b": 50,
+			}, nil)
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(50)))
+
+			// Once policy A is reconciled, it receives its own independent clean counter (2)
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: nnA})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reconciler.SyncMirroredCounts(ctx)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnA, &pA)).To(Succeed())
+			Expect(k8sClient.Get(ctx, nnB, &pB)).To(Succeed())
+			Expect(pA.Status.TotalRequestsMirrored).To(Equal(int64(2)))
+			Expect(pB.Status.TotalRequestsMirrored).To(Equal(int64(50)))
+		})
+
 		It("should fall back to a zero-cluster baseline when all policies are invalid or invalidated", func() {
 			nnInvalid := types.NamespacedName{Name: "all-invalid-1", Namespace: "default"}
 			nnDrop := types.NamespacedName{Name: "becomes-invalid", Namespace: "default"}
